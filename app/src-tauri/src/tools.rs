@@ -364,9 +364,15 @@ pub async fn zip_list(
     state: State<'_, AppState>,
     url: String,
     pending_id: Option<u64>,
+    proxy: Option<String>,
 ) -> Res<ZipListing> {
     let meta = crate::commands::pending_meta(&state, pending_id).unwrap_or_default();
-    state.engine.zip_list(&url, &meta).await.map_err(err)
+    crate::commands::ensure_proxy_password(&state.engine, proxy.as_deref()).await;
+    state
+        .engine
+        .zip_list_via(&url, &meta, proxy.as_deref())
+        .await
+        .map_err(err)
 }
 
 #[derive(Debug, Deserialize)]
@@ -382,11 +388,14 @@ pub struct ZipPick {
     queue_id: Option<i64>,
     #[serde(default)]
     start_paused: bool,
+    /// A saved proxy's id, or `direct`; absent follows the settings.
+    proxy: Option<String>,
 }
 
 /// Adds files picked out of a ZIP archive. Returns how many were added.
-#[tauri::command(async)]
-pub fn add_zip_entries(state: State<'_, AppState>, pick: ZipPick) -> Res<usize> {
+#[tauri::command]
+pub async fn add_zip_entries(state: State<'_, AppState>, pick: ZipPick) -> Res<usize> {
+    crate::commands::ensure_proxy_password(&state.engine, pick.proxy.as_deref()).await;
     let meta = crate::commands::pending_meta(&state, pick.pending_id).unwrap_or_default();
     let mut added = 0;
     for item in &pick.entries {
@@ -407,6 +416,7 @@ pub fn add_zip_entries(state: State<'_, AppState>, pick: ZipPick) -> Res<usize> 
                 zip_entry: Some(entry),
                 queue_id: pick.queue_id,
                 start_paused: pick.start_paused,
+                proxy: pick.proxy.clone(),
                 ..Default::default()
             })
             .map_err(err)?;

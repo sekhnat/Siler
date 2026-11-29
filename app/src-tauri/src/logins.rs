@@ -1,6 +1,8 @@
-//! Saved server logins and the proxy password, kept in the desktop keyring through the
-//! Secret Service API (KWallet, GNOME Keyring, KeePassXC…). Nothing is read until a server
-//! asks for a login, so starting Siler never pops up an unlock prompt.
+//! Saved server logins and the saved proxies' passwords, kept in the desktop keyring through
+//! the Secret Service API (KWallet, GNOME Keyring, KeePassXC…). Nothing is read until a
+//! server asks for a login, so starting Siler never pops up an unlock prompt, except when a
+//! proxy with a login is already in use (Manual mode, a site's rule or an unfinished
+//! download): then its password is read once at start.
 
 use crate::i18n::{tr, tr_args};
 use oo7::Keyring;
@@ -113,10 +115,12 @@ pub async fn forget(host: &str) -> Result<(), String> {
         .map_err(|e| e.to_string())
 }
 
-pub async fn proxy_password() -> Option<String> {
+/// The password of the saved proxy `id`. The first saved proxy has the id `proxy`, which
+/// is where the single manual proxy's password was kept before there was a list.
+pub async fn proxy_password(id: &str) -> Option<String> {
     let k = keyring().await?;
     let item = k
-        .search_items(&attrs(PROXY, PROXY))
+        .search_items(&attrs(PROXY, id))
         .await
         .ok()?
         .into_iter()
@@ -124,22 +128,41 @@ pub async fn proxy_password() -> Option<String> {
     read_secret(&item).await.ok()
 }
 
-/// Whether a proxy password is saved (without reading it, so no unlock prompt).
-pub async fn proxy_password_saved() -> bool {
-    match keyring().await {
-        Some(k) => k
-            .search_items(&attrs(PROXY, PROXY))
-            .await
-            .is_ok_and(|items| !items.is_empty()),
-        None => false,
+/// The saved proxies that have a password in the keyring (without reading any, so no
+/// unlock prompt).
+pub async fn proxy_password_ids() -> Vec<String> {
+    let Some(k) = keyring().await else {
+        return Vec::new();
+    };
+    let query = HashMap::from([("application", "siler"), ("kind", PROXY)]);
+    let mut out = Vec::new();
+    for item in k.search_items(&query).await.unwrap_or_default() {
+        if let Ok(a) = item.attributes().await
+            && let Some(id) = a.get("host")
+        {
+            out.push(id.clone());
+        }
     }
+    out.sort();
+    out
 }
 
-pub async fn set_proxy_password(password: Option<&str>) -> Result<(), String> {
+/// Saves the password of the saved proxy `id` (`name` is what the keyring shows for it), or
+/// forgets it when empty.
+pub async fn set_proxy_password(
+    id: &str,
+    name: &str,
+    password: Option<&str>,
+) -> Result<(), String> {
     let k = keyring().await.ok_or_else(|| tr("logins-no-keyring"))?;
     match password.filter(|p| !p.is_empty()) {
         Some(p) => k
-            .create_item("Siler proxy password", &attrs(PROXY, PROXY), p, true)
+            .create_item(
+                &format!("Siler proxy password ({name})"),
+                &attrs(PROXY, id),
+                p,
+                true,
+            )
             .await
             .map_err(|e| {
                 tr_args(
@@ -147,9 +170,6 @@ pub async fn set_proxy_password(password: Option<&str>) -> Result<(), String> {
                     vec![("why", e.to_string().into())],
                 )
             }),
-        None => k
-            .delete(&attrs(PROXY, PROXY))
-            .await
-            .map_err(|e| e.to_string()),
+        None => k.delete(&attrs(PROXY, id)).await.map_err(|e| e.to_string()),
     }
 }

@@ -56,6 +56,62 @@ pub struct ProxySettings {
     /// An FTP proxy for ftp:// addresses (`USER user@host`); none when empty.
     pub ftp_host: String,
     pub ftp_port: u16,
+    /// The proxies the user saved. Manual mode uses the one named by `manual`, and each
+    /// download or site can choose another (see [`PICK_DIRECT`]).
+    pub proxies: Vec<SavedProxy>,
+    /// The id of the saved proxy Manual mode uses; empty when none.
+    pub manual: String,
+}
+
+/// What a download or site rule picks to mean "no proxy at all"; any other pick is a saved
+/// proxy's id, and no pick means the settings' own way.
+pub const PICK_DIRECT: &str = "direct";
+
+/// The most proxies that can be saved.
+const MAX_SAVED: usize = 64;
+
+/// One proxy the user saved. Its password, if it has a username, is kept by the app
+/// (keyring) under its id.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SavedProxy {
+    /// Stays the same when the rest is edited; what picks and keyring items refer to.
+    pub id: String,
+    pub name: String,
+    pub scheme: ProxyScheme,
+    pub host: String,
+    pub port: u16,
+    /// Leave empty when the proxy needs no login.
+    pub username: String,
+}
+
+impl Default for SavedProxy {
+    fn default() -> Self {
+        SavedProxy {
+            id: String::new(),
+            name: String::new(),
+            scheme: ProxyScheme::Http,
+            host: String::new(),
+            port: 8080,
+            username: String::new(),
+        }
+    }
+}
+
+impl SavedProxy {
+    /// `host:port`, for showing.
+    pub fn address(&self) -> String {
+        if self.host.contains(':') {
+            format!("[{}]:{}", self.host, self.port)
+        } else {
+            format!("{}:{}", self.host, self.port)
+        }
+    }
+
+    /// The proxy needs a password from the keyring.
+    pub fn needs_password(&self) -> bool {
+        !self.username.trim().is_empty()
+    }
 }
 
 impl Default for ProxySettings {
@@ -70,6 +126,8 @@ impl Default for ProxySettings {
             script: String::new(),
             ftp_host: String::new(),
             ftp_port: 21,
+            proxies: Vec::new(),
+            manual: String::new(),
         }
     }
 }
@@ -78,6 +136,95 @@ impl ProxySettings {
     /// The manual proxy needs a password from the keyring.
     pub fn needs_password(&self) -> bool {
         self.mode == ProxyMode::Manual && !self.username.trim().is_empty()
+    }
+
+    /// The saved proxy with this id.
+    pub fn saved(&self, id: &str) -> Option<&SavedProxy> {
+        self.proxies.iter().find(|p| p.id == id)
+    }
+
+    /// The same settings with only `proxy` in use, for a download that picked it: Manual
+    /// mode, the exception list kept, no script and no FTP proxy.
+    pub fn through(&self, proxy: &SavedProxy) -> ProxySettings {
+        ProxySettings {
+            mode: ProxyMode::Manual,
+            scheme: proxy.scheme,
+            host: proxy.host.clone(),
+            port: proxy.port,
+            username: proxy.username.clone(),
+            no_proxy: self.no_proxy.clone(),
+            ..ProxySettings {
+                script: String::new(),
+                ftp_host: String::new(),
+                ..Default::default()
+            }
+        }
+    }
+
+    /// Tidies the saved proxies and keeps the older single manual proxy in step.
+    ///
+    /// Settings from before the list existed have the manual proxy in `scheme`, `host`,
+    /// `port` and `username`: it becomes the first saved proxy, under the id `proxy` (what
+    /// its password was already kept under). Those four fields keep copying the one Manual
+    /// mode uses, so an older Siler reading these settings still finds its proxy.
+    pub(crate) fn normalize(&mut self) {
+        if self.proxies.is_empty() && !self.host.trim().is_empty() {
+            self.proxies.push(SavedProxy {
+                id: "proxy".into(),
+                name: String::new(),
+                scheme: self.scheme,
+                host: self.host.clone(),
+                port: self.port,
+                username: self.username.clone(),
+            });
+            self.manual = "proxy".into();
+        }
+        let mut seen = std::collections::HashSet::new();
+        let mut made = Vec::new();
+        for mut p in std::mem::take(&mut self.proxies) {
+            p.host = p.host.trim().trim_matches(['[', ']']).to_string();
+            if p.host.is_empty() || made.len() >= MAX_SAVED {
+                continue;
+            }
+            p.username = p.username.trim().to_string();
+            if p.port == 0 {
+                p.port = match p.scheme {
+                    ProxyScheme::Http => 8080,
+                    ProxyScheme::Https => 443,
+                    _ => 1080,
+                };
+            }
+            p.id = p.id.trim().to_string();
+            while p.id.is_empty() || p.id == PICK_DIRECT || !seen.insert(p.id.clone()) {
+                p.id = format!("p-{:08x}", fastrand::u32(..));
+            }
+            p.name = p.name.trim().chars().take(64).collect();
+            if p.name.is_empty() {
+                p.name = p.address();
+            }
+            made.push(p);
+        }
+        self.proxies = made;
+        if self.saved(&self.manual).is_none() {
+            self.manual.clear();
+        }
+        match self.saved(&self.manual).cloned() {
+            Some(p) => {
+                self.scheme = p.scheme;
+                self.host = p.host;
+                self.port = p.port;
+                self.username = p.username;
+            }
+            None => {
+                self.host.clear();
+                self.username.clear();
+            }
+        }
+    }
+
+    /// Whether `pick` (a download's or site's choice) names no proxy that exists.
+    pub fn is_gone(&self, pick: &str) -> bool {
+        pick != PICK_DIRECT && self.saved(pick).is_none()
     }
 }
 
@@ -826,5 +973,134 @@ mod tests {
         assert!(s.needs_password());
         s.mode = ProxyMode::None;
         assert_eq!(route(&s).summary(), "no proxy");
+    }
+
+    fn saved(id: &str, host: &str) -> SavedProxy {
+        SavedProxy {
+            id: id.into(),
+            host: host.into(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn the_single_manual_proxy_becomes_the_first_saved_one() {
+        let mut s = ProxySettings {
+            mode: ProxyMode::Manual,
+            scheme: ProxyScheme::Socks5,
+            host: "proxy.lan".into(),
+            port: 1080,
+            username: "me".into(),
+            ..Default::default()
+        };
+        s.normalize();
+        assert_eq!(s.proxies.len(), 1);
+        let p = &s.proxies[0];
+        // The id its password was already kept under.
+        assert_eq!(p.id, "proxy");
+        assert_eq!(p.name, "proxy.lan:1080");
+        assert_eq!(
+            (p.scheme, p.port, p.username.as_str()),
+            (ProxyScheme::Socks5, 1080, "me")
+        );
+        assert_eq!(s.manual, "proxy");
+        assert!(s.needs_password());
+        assert_eq!(route(&s).http.as_deref(), Some("socks5h://proxy.lan:1080"));
+        // Again: nothing changes.
+        let before = s.clone();
+        s.normalize();
+        assert_eq!(s, before);
+    }
+
+    #[test]
+    fn the_manual_fields_follow_the_chosen_saved_proxy() {
+        let mut s = ProxySettings {
+            mode: ProxyMode::Manual,
+            proxies: vec![
+                saved("a", "one.lan"),
+                SavedProxy {
+                    scheme: ProxyScheme::Socks4a,
+                    port: 9050,
+                    username: " tor ".into(),
+                    ..saved("b", "two.lan")
+                },
+            ],
+            manual: "b".into(),
+            ..Default::default()
+        };
+        s.normalize();
+        assert_eq!(
+            (s.host.as_str(), s.port, s.scheme),
+            ("two.lan", 9050, ProxyScheme::Socks4a)
+        );
+        assert_eq!(s.username, "tor");
+        assert_eq!(route(&s).http.as_deref(), Some("socks4a://two.lan:9050"));
+        // Removing it leaves Manual with nothing, and an older Siler with no stale proxy.
+        s.proxies.retain(|p| p.id != "b");
+        s.normalize();
+        assert_eq!(
+            (s.manual.as_str(), s.host.as_str(), s.username.as_str()),
+            ("", "", "")
+        );
+        assert!(route(&s).is_direct());
+        assert_eq!(s.proxies.len(), 1);
+    }
+
+    #[test]
+    fn saved_proxies_are_tidied() {
+        let mut s = ProxySettings {
+            proxies: vec![
+                saved("a", " one.lan "),
+                saved("a", "two.lan"),
+                saved("", "three.lan"),
+                saved(PICK_DIRECT, "four.lan"),
+                saved("e", "   "),
+                SavedProxy {
+                    port: 0,
+                    scheme: ProxyScheme::Socks5,
+                    ..saved("f", "[::1]")
+                },
+            ],
+            ..Default::default()
+        };
+        s.normalize();
+        let hosts: Vec<_> = s.proxies.iter().map(|p| p.host.as_str()).collect();
+        assert_eq!(
+            hosts,
+            ["one.lan", "two.lan", "three.lan", "four.lan", "::1"]
+        );
+        let mut ids: Vec<_> = s.proxies.iter().map(|p| p.id.clone()).collect();
+        assert_eq!(ids[0], "a");
+        ids.sort();
+        ids.dedup();
+        assert_eq!(ids.len(), 5, "every id is its own");
+        assert!(s.proxies.iter().all(|p| p.id != PICK_DIRECT));
+        let last = s.proxies.last().unwrap();
+        assert_eq!((last.port, last.name.as_str()), (1080, "[::1]:1080"));
+        assert!(s.is_gone("nope") && !s.is_gone(PICK_DIRECT) && !s.is_gone("a"));
+    }
+
+    #[test]
+    fn one_saved_proxy_for_one_download() {
+        let s = ProxySettings {
+            mode: ProxyMode::Script,
+            script: "http://wpad/proxy.pac".into(),
+            ftp_host: "ftp.lan".into(),
+            no_proxy: "intranet".into(),
+            ..Default::default()
+        };
+        let one = SavedProxy {
+            scheme: ProxyScheme::Https,
+            port: 8443,
+            username: "me".into(),
+            ..saved("a", "p.lan")
+        };
+        let through = s.through(&one);
+        assert_eq!(through.mode, ProxyMode::Manual);
+        assert!(through.needs_password());
+        let r = route(&through);
+        assert_eq!(r.https.as_deref(), Some("https://p.lan:8443"));
+        assert_eq!((r.script, r.ftp), (None, None));
+        assert_eq!(r.no_proxy, "intranet");
     }
 }

@@ -6,7 +6,7 @@ use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as B64;
 use md5::{Digest, Md5};
 use ntlm_check::{challenge, right_answer};
-use siler_core::proxy::{ProxyMode, ProxyScheme, ProxyWhy};
+use siler_core::proxy::{ProxyMode, ProxyScheme, ProxyWhy, SavedProxy};
 use siler_core::{DownloadInfo, Engine, Error, Login, NewDownload, RequestMeta, Settings, Status};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
@@ -674,7 +674,13 @@ async fn a_wrong_ntlm_proxy_password_is_sent_once() {
         let d = finished(&e, id).await;
         assert_eq!(
             d.error.as_deref(),
-            Some("The proxy needs a username and password")
+            Some(
+                format!(
+                    "The proxy http://127.0.0.1:{} didn't accept the username and password",
+                    proxy.port
+                )
+                .as_str()
+            )
         );
     }
     assert_eq!(proxy.answers.load(SeqCst), 1);
@@ -706,4 +712,323 @@ async fn tunnels_log_in() {
             "{user}: TLS to a plain server: {result:?}"
         );
     }
+}
+
+// ---------------------------------------------------------------- saved proxies
+
+fn save(s: &mut Settings, id: &str, scheme: ProxyScheme, port: u16, user: &str) {
+    s.proxy.proxies.push(SavedProxy {
+        id: id.into(),
+        name: id.into(),
+        scheme,
+        host: "127.0.0.1".into(),
+        port,
+        username: user.into(),
+    });
+}
+
+fn via(url: String, proxy: &str) -> NewDownload {
+    NewDownload {
+        url,
+        proxy: Some(proxy.into()),
+        ..Default::default()
+    }
+}
+
+fn uses(socks: &Socks) -> usize {
+    socks.used.lock().unwrap().len()
+}
+
+#[tokio::test]
+async fn a_download_goes_through_the_proxy_it_picked() {
+    let web = Server::start(Auth::None).await;
+    let socks = Socks::start(None).await;
+    let tmp = tempfile::tempdir().unwrap();
+    let e = engine(tmp.path(), |s| {
+        save(s, "s", ProxyScheme::Socks5, socks.port, "")
+    })
+    .await;
+    let url = format!("http://files.invalid:{}/a.bin", web.port);
+    let id = e.add(via(url.clone(), "s")).unwrap();
+    assert_eq!(e.get(id).unwrap().proxy.as_deref(), Some("s"));
+    complete(&finished(&e, id).await);
+    assert!(uses(&socks) > 0);
+
+    // Without a pick it still goes the settings' way, which is no proxy: `.invalid` is
+    // nowhere.
+    let before = uses(&socks);
+    let id = add(&e, url);
+    assert_eq!(finished(&e, id).await.status, Status::Failed);
+    assert_eq!(uses(&socks), before);
+}
+
+#[tokio::test]
+async fn a_pick_beats_the_settings_proxy_and_no_pick_follows_it() {
+    let web = Server::start(Auth::None).await;
+    let global = Server::start(Auth::None).await;
+    let socks = Socks::start(None).await;
+    let tmp = tempfile::tempdir().unwrap();
+    let e = engine(tmp.path(), |s| {
+        save(s, "global", ProxyScheme::Http, global.port, "");
+        save(s, "s", ProxyScheme::Socks5, socks.port, "");
+        s.proxy.mode = ProxyMode::Manual;
+        s.proxy.manual = "global".into();
+    })
+    .await;
+    let url = format!("http://files.invalid:{}/a.bin", web.port);
+
+    complete(&finished(&e, e.add(via(url.clone(), "s")).unwrap()).await);
+    assert!(uses(&socks) > 0);
+    assert_eq!(global.times(), 0, "the settings' proxy was not asked");
+
+    complete(&finished(&e, add(&e, url.clone())).await);
+    assert!(global.times() > 0);
+
+    // The saved proxy the settings use can be picked too.
+    let before = global.times();
+    complete(&finished(&e, e.add(via(url, "global")).unwrap()).await);
+    assert!(global.times() > before);
+}
+
+#[tokio::test]
+async fn direct_ignores_a_proxy_that_is_down() {
+    let web = Server::start(Auth::None).await;
+    let tmp = tempfile::tempdir().unwrap();
+    let dead = dead_port().await;
+    let e = engine(tmp.path(), |s| manual(s, ProxyScheme::Http, dead, "")).await;
+    let url = format!("http://127.0.0.1:{}/a.bin", web.port);
+    complete(&finished(&e, e.add(via(url.clone(), "direct")).unwrap()).await);
+    // The same address with no pick has to go through the dead proxy.
+    assert_eq!(finished(&e, add(&e, url)).await.status, Status::Failed);
+}
+
+#[tokio::test]
+async fn a_site_picks_a_proxy_and_a_download_can_pick_another() {
+    let web = Server::start(Auth::None).await;
+    let (one, two) = (Socks::start(None).await, Socks::start(None).await);
+    let tmp = tempfile::tempdir().unwrap();
+    let e = engine(tmp.path(), |s| {
+        save(s, "one", ProxyScheme::Socks5, one.port, "");
+        save(s, "two", ProxyScheme::Socks5, two.port, "");
+        s.server_limits = vec![siler_core::ServerLimit {
+            host: "files.invalid".into(),
+            proxy: Some("one".into()),
+            ..Default::default()
+        }];
+    })
+    .await;
+    let url = format!("http://files.invalid:{}/a.bin", web.port);
+    complete(&finished(&e, add(&e, url.clone())).await);
+    assert!(uses(&one) > 0 && uses(&two) == 0);
+
+    let before = uses(&one);
+    complete(&finished(&e, e.add(via(url, "two")).unwrap()).await);
+    assert!(uses(&two) > 0);
+    assert_eq!(uses(&one), before);
+}
+
+#[tokio::test]
+async fn a_proxy_that_is_down_never_means_connecting_directly() {
+    let web = Server::start(Auth::None).await;
+    let tmp = tempfile::tempdir().unwrap();
+    let dead = dead_port().await;
+    let e = engine(tmp.path(), |s| save(s, "d", ProxyScheme::Socks5, dead, "")).await;
+    // The server is right there, with no proxy in the way.
+    let id = e
+        .add(via(format!("http://127.0.0.1:{}/a.bin", web.port), "d"))
+        .unwrap();
+    let d = finished(&e, id).await;
+    assert_eq!(d.status, Status::Failed);
+    assert!(
+        d.error.as_deref().unwrap_or("").contains("proxy"),
+        "{:?}",
+        d.error
+    );
+    assert_eq!(web.times(), 0, "it went round the proxy");
+}
+
+#[tokio::test]
+async fn a_saved_proxy_with_a_login() {
+    let web = Server::start(Auth::None).await;
+    let socks = Socks::start(Some(("puser", "secret"))).await;
+    let tmp = tempfile::tempdir().unwrap();
+    let e = engine(tmp.path(), |s| {
+        save(s, "s", ProxyScheme::Socks5, socks.port, "puser")
+    })
+    .await;
+    let url = format!("http://files.invalid:{}/a.bin", web.port);
+
+    e.set_saved_proxy_password("s", Some("wrong".into()));
+    let d = finished(&e, e.add(via(url.clone(), "s")).unwrap()).await;
+    assert_eq!(d.status, Status::Failed);
+    assert_eq!(
+        d.error.as_deref(),
+        Some(
+            format!(
+                "The proxy socks5h://127.0.0.1:{} didn't accept the username and password",
+                socks.port
+            )
+            .as_str()
+        )
+    );
+
+    // Typing the right one applies to the next try at once.
+    e.set_saved_proxy_password("s", Some("secret".into()));
+    e.resume(d.id).unwrap();
+    complete(&finished(&e, d.id).await);
+}
+
+#[tokio::test]
+async fn two_proxies_with_logins_keep_their_own_passwords() {
+    let web = Server::start(Auth::None).await;
+    let (one, two) = (
+        Socks::start(Some(("puser", "secret"))).await,
+        Socks::start(Some(("puser", "other"))).await,
+    );
+    let tmp = tempfile::tempdir().unwrap();
+    let e = engine(tmp.path(), |s| {
+        save(s, "one", ProxyScheme::Socks5, one.port, "puser");
+        save(s, "two", ProxyScheme::Socks5, two.port, "puser");
+    })
+    .await;
+    e.set_saved_proxy_password("one", Some("secret".into()));
+    e.set_saved_proxy_password("two", Some("other".into()));
+    let url = format!("http://files.invalid:{}/a.bin", web.port);
+    complete(&finished(&e, e.add(via(url.clone(), "one")).unwrap()).await);
+    complete(&finished(&e, e.add(via(url, "two")).unwrap()).await);
+}
+
+#[tokio::test]
+async fn a_proxy_that_was_removed_is_an_error() {
+    let web = Server::start(Auth::None).await;
+    let socks = Socks::start(None).await;
+    let tmp = tempfile::tempdir().unwrap();
+    let e = engine(tmp.path(), |s| {
+        save(s, "s", ProxyScheme::Socks5, socks.port, "")
+    })
+    .await;
+    let url = format!("http://files.invalid:{}/a.bin", web.port);
+    assert!(matches!(
+        e.add(via(url.clone(), "nope")),
+        Err(Error::ProxyGone)
+    ));
+    assert!(matches!(
+        e.set_download_proxy(1, Some("nope".into())).await,
+        Err(Error::ProxyGone)
+    ));
+
+    let id = e
+        .add(NewDownload {
+            start_paused: true,
+            ..via(url, "s")
+        })
+        .unwrap();
+    let mut settings = e.settings();
+    settings.proxy.proxies.clear();
+    e.set_settings(settings).unwrap();
+    e.resume(id).unwrap();
+    let d = finished(&e, id).await;
+    assert_eq!(d.status, Status::Failed);
+    assert!(
+        d.error.as_deref().unwrap_or("").contains("was removed"),
+        "{:?}",
+        d.error
+    );
+    assert_eq!(uses(&socks), 0);
+
+    // Choosing again fixes it.
+    e.set_download_proxy(id, Some("direct".into()))
+        .await
+        .unwrap();
+    assert_eq!(e.get(id).unwrap().proxy.as_deref(), Some("direct"));
+}
+
+#[tokio::test]
+async fn the_pick_stays_with_the_download() {
+    let web = Server::start(Auth::None).await;
+    let (one, two) = (Socks::start(None).await, Socks::start(None).await);
+    let tmp = tempfile::tempdir().unwrap();
+    let url = format!("http://files.invalid:{}/a.bin", web.port);
+    let e = engine(tmp.path(), |s| {
+        save(s, "one", ProxyScheme::Socks5, one.port, "");
+        save(s, "two", ProxyScheme::Socks5, two.port, "");
+    })
+    .await;
+    let id = e
+        .add(NewDownload {
+            start_paused: true,
+            ..via(url, "one")
+        })
+        .unwrap();
+    e.set_download_proxy(id, Some("two".into())).await.unwrap();
+    // Back to following the settings, and to the pick again.
+    e.set_download_proxy(id, None).await.unwrap();
+    assert_eq!(e.get(id).unwrap().proxy, None);
+    e.set_download_proxy(id, Some("two".into())).await.unwrap();
+    drop(e);
+
+    // After a restart of the app it is still there, and it is the one used.
+    let e = Engine::open(tmp.path().join("data")).unwrap();
+    assert_eq!(e.get(id).unwrap().proxy.as_deref(), Some("two"));
+    e.resume(id).unwrap();
+    complete(&finished(&e, id).await);
+    assert!(uses(&one) == 0 && uses(&two) > 0);
+
+    // Downloading it again keeps the choice.
+    e.redownload(id, false).await.unwrap();
+    complete(&finished(&e, id).await);
+    assert_eq!(e.get(id).unwrap().proxy.as_deref(), Some("two"));
+    assert_eq!(uses(&one), 0);
+
+    // A finished download has nothing left to send.
+    assert!(e.set_download_proxy(id, None).await.is_err());
+}
+
+#[tokio::test]
+async fn changing_the_proxy_of_a_running_download_restarts_it_through_the_new_one() {
+    let web = Server::start(Auth::None).await;
+    let (one, two) = (Socks::start(None).await, Socks::start(None).await);
+    let tmp = tempfile::tempdir().unwrap();
+    let e = engine(tmp.path(), |s| {
+        save(s, "one", ProxyScheme::Socks5, one.port, "");
+        save(s, "two", ProxyScheme::Socks5, two.port, "");
+        // Slow enough to still be running.
+        s.global_speed_limit = 512 * 1024;
+    })
+    .await;
+    let url = format!("http://files.invalid:{}/a.bin", web.port);
+    let id = e.add(via(url, "one")).unwrap();
+    let until = Instant::now() + Duration::from_secs(20);
+    while e.get(id).unwrap().downloaded == 0 {
+        assert!(Instant::now() < until, "never started");
+        tokio::time::sleep(Duration::from_millis(40)).await;
+    }
+    e.set_download_proxy(id, Some("two".into())).await.unwrap();
+    let mut settings = e.settings();
+    settings.global_speed_limit = 0;
+    e.set_settings(settings).unwrap();
+    complete(&finished(&e, id).await);
+    assert!(uses(&one) > 0 && uses(&two) > 0);
+}
+
+#[tokio::test]
+async fn the_old_manual_proxy_is_the_first_saved_one() {
+    let web = Server::start(Auth::None).await;
+    let global = Server::start(Auth::None).await;
+    let tmp = tempfile::tempdir().unwrap();
+    let e = engine(tmp.path(), |s| {
+        manual(s, ProxyScheme::Http, global.port, "")
+    })
+    .await;
+    let saved = e.settings().proxy;
+    assert_eq!((saved.proxies.len(), saved.manual.as_str()), (1, "proxy"));
+    assert_eq!(saved.proxies[0].port, global.port);
+    complete(
+        &finished(
+            &e,
+            add(&e, format!("http://files.invalid:{}/a.bin", web.port)),
+        )
+        .await,
+    );
+    assert!(global.times() > 0);
 }

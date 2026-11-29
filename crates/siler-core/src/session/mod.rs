@@ -222,7 +222,7 @@ enum Miss {
 impl Net {
     /// Sends a request, choosing the way out for each hop, following redirects and
     /// answering logins. A 401 nobody can answer is [`Error::AuthRequired`], and so is a
-    /// proxy's 407 unless the settings hold that proxy's login ([`Error::ProxyAuth`]);
+    /// proxy's 407 unless the settings hold that proxy's login ([`Error::ProxyAuth`], which names the proxy);
     /// every other status is the caller's to read.
     pub(crate) async fn send(&self, req: Request<'_>) -> Result<Reply> {
         let mut target = req.url.clone();
@@ -357,7 +357,10 @@ impl Net {
                         .as_ref()
                         .filter(|_| exit.forwards(target.scheme() == "https"));
                     let Some(auth) = asks else {
-                        return Err(Error::ProxyAuth);
+                        return Err(Error::ProxyAuth {
+                            proxy: exit.proxy().map(|p| p.to_string()).unwrap_or_default(),
+                            rejected: false,
+                        });
                     };
                     let challenge = parse_challenge_in(resp.headers(), &PROXY_AUTHENTICATE);
                     let realm = challenge.as_ref().and_then(|c| c.realm.clone());

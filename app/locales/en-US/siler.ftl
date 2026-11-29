@@ -444,6 +444,8 @@ properties-added = Added
 properties-finished = Finished
 properties-close = Close
 properties-save = Save
+properties-proxy = Proxy
+properties-restarts-through-the-new-proxy = A running download starts again through the new one.
 
 ## queue
 
@@ -467,6 +469,22 @@ queue-delete-2 = Delete
 queue-cancel = Cancel
 queue-picker-the-queue-these-downloads-go-into = The queue these downloads go into
 queue-picker-queue = Queue
+
+## proxies
+
+proxies-saved = Saved proxies
+proxies-saved-hint = Choose one for Manual mode above, for a site below, or for a single download when you add it.
+proxies-name = Name
+proxies-add = Add a proxy
+proxies-use = Proxy to use
+proxies-add-one-below = Add one under Saved proxies.
+
+## proxy-picker
+
+proxy-picker-proxy = Proxy
+proxy-picker-the-proxy-these-downloads-go-through = The proxy these downloads go through
+proxy-picker-default = Default ({ $proxy })
+proxy-picker-default-site = Default (this site's: { $proxy })
 
 ## quota
 
@@ -970,6 +988,9 @@ settings-a-queue-finished = A queue finished
 settings-choose-a-sound = Choose a sound
 settings-try-the-command-on-a-file = Try the command on a file
 settings-no-proxy = No proxy
+settings-site-proxy = Proxy
+settings-site-proxy-hint = The proxy its downloads use, unless a download picks another
+settings-site-proxy-default = Default
 settings-manual = Manual
 
 ## sidebar (script)
@@ -1272,6 +1293,7 @@ error-auth-rejected = { $host } didn't accept the username and password
 error-proxy-auth = The proxy needs a username and password
 error-proxy-login-required = The proxy { $host } needs a username and password
 error-proxy-login-rejected = The proxy { $host } didn't accept the username and password
+error-proxy-gone = The proxy chosen for this download was removed. Choose another in Properties.
 error-proxy-script = The proxy script didn't work, so nothing was sent: { $why }
 error-ftp =
     { $code ->

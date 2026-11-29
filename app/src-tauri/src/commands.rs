@@ -118,9 +118,11 @@ pub async fn probe_url(
     state: State<'_, AppState>,
     url: String,
     pending_id: Option<u64>,
+    proxy: Option<String>,
 ) -> Result<ProbeResult, ProbeError> {
     let meta = pending_meta(&state, pending_id).unwrap_or_default();
-    let mut result = state.engine.probe(&url, &meta).await;
+    ensure_proxy_password(&state.engine, proxy.as_deref()).await;
+    let mut result = state.engine.probe_via(&url, &meta, proxy.as_deref()).await;
     // A saved login is used without asking.
     if let Err(e) = &result
         && let Some(req) = e.login_request()
@@ -128,7 +130,7 @@ pub async fn probe_url(
         && let Some(login) = logins::find(&req.host).await
     {
         let _ = state.engine.set_login(&req.host, login);
-        result = state.engine.probe(&url, &meta).await;
+        result = state.engine.probe_via(&url, &meta, proxy.as_deref()).await;
     }
     result.map_err(|e| ProbeError {
         message: e.to_string(),
@@ -300,17 +302,68 @@ pub async fn check_proxy(
         .map_err(err)
 }
 
-/// Saves the manual proxy's password in the keyring and uses it right away.
+/// Saves a saved proxy's password in the keyring and uses it right away.
 #[tauri::command]
-pub async fn set_proxy_password(state: State<'_, AppState>, password: Option<String>) -> Res<()> {
+pub async fn set_proxy_password(
+    state: State<'_, AppState>,
+    id: String,
+    password: Option<String>,
+) -> Res<()> {
     let password = password.filter(|p| !p.is_empty());
-    state.engine.set_proxy_password(password.clone());
-    logins::set_proxy_password(password.as_deref()).await
+    state.engine.set_saved_proxy_password(&id, password.clone());
+    let name = state
+        .engine
+        .settings()
+        .proxy
+        .saved(&id)
+        .map(|p| p.name.clone())
+        .unwrap_or_default();
+    logins::set_proxy_password(&id, &name, password.as_deref()).await
+}
+
+/// Which saved proxies have a password in the keyring.
+#[tauri::command]
+pub async fn saved_proxy_passwords() -> Vec<String> {
+    logins::proxy_password_ids().await
+}
+
+/// Takes a removed proxy's password out of the keyring.
+#[tauri::command]
+pub async fn forget_proxy_password(state: State<'_, AppState>, id: String) -> Res<()> {
+    state.engine.set_saved_proxy_password(&id, None);
+    logins::set_proxy_password(&id, "", None).await
+}
+
+/// Gives the engine the password of a saved proxy about to be used, when it has one in the
+/// keyring and the engine doesn't know it yet (it only reads the ones already in use at
+/// start, so that starting Siler doesn't ask the keyring for the others).
+pub async fn ensure_proxy_password(engine: &siler_core::Engine, id: Option<&str>) {
+    let Some(id) = id else { return };
+    let needs = engine
+        .settings()
+        .proxy
+        .saved(id)
+        .is_some_and(|p| p.needs_password());
+    if needs
+        && !engine.has_proxy_password(id)
+        && let Some(password) = logins::proxy_password(id).await
+    {
+        engine.set_saved_proxy_password(id, Some(password));
+    }
 }
 
 #[tauri::command]
-pub async fn proxy_password_saved() -> bool {
-    logins::proxy_password_saved().await
+pub async fn set_download_proxy(
+    state: State<'_, AppState>,
+    id: i64,
+    proxy: Option<String>,
+) -> Res<()> {
+    ensure_proxy_password(&state.engine, proxy.as_deref()).await;
+    state
+        .engine
+        .set_download_proxy(id, proxy)
+        .await
+        .map_err(err)
 }
 
 #[derive(Serialize)]
@@ -343,10 +396,13 @@ pub struct AddArgs {
     checksum: Option<String>,
     /// Mirrors, one address each; absent keeps the ones that came with the item.
     mirrors: Option<Vec<String>>,
+    /// A saved proxy's id, or `direct`; absent follows the settings.
+    proxy: Option<String>,
 }
 
-#[tauri::command(async)]
-pub fn add_download(app: AppHandle, state: State<'_, AppState>, args: AddArgs) -> Res<i64> {
+#[tauri::command]
+pub async fn add_download(app: AppHandle, state: State<'_, AppState>, args: AddArgs) -> Res<i64> {
+    ensure_proxy_password(&state.engine, args.proxy.as_deref()).await;
     let meta = pending_meta(&state, args.pending_id).unwrap_or_default();
     let extra = args.pending_id.and_then(|id| {
         let p = state.pending.lock().unwrap();
@@ -372,6 +428,7 @@ pub fn add_download(app: AppHandle, state: State<'_, AppState>, args: AddArgs) -
             pieces: extra.and_then(|e| e.pieces),
             zip_entry: None,
             link,
+            proxy: args.proxy,
         })
         .map_err(err)?;
     forget_pending(&state, args.pending_id);
@@ -388,17 +445,25 @@ pub async fn probe_media(
     state: State<'_, AppState>,
     url: String,
     pending_id: Option<u64>,
+    proxy: Option<String>,
 ) -> Result<siler_core::MediaProbe, ProbeError> {
     let meta = pending_meta(&state, pending_id).unwrap_or_default();
     let hint = pending_hint(&state, pending_id, &url);
-    let mut result = state.engine.probe_media(&url, &meta, hint.as_ref()).await;
+    ensure_proxy_password(&state.engine, proxy.as_deref()).await;
+    let mut result = state
+        .engine
+        .probe_media_via(&url, &meta, hint.as_ref(), proxy.as_deref())
+        .await;
     if let Err(e) = &result
         && let Some(req) = e.login_request()
         && !req.rejected
         && let Some(login) = logins::find(&req.host).await
     {
         let _ = state.engine.set_login(&req.host, login);
-        result = state.engine.probe_media(&url, &meta, hint.as_ref()).await;
+        result = state
+            .engine
+            .probe_media_via(&url, &meta, hint.as_ref(), proxy.as_deref())
+            .await;
     }
     result.map_err(|e| ProbeError {
         message: e.to_string(),
@@ -421,11 +486,14 @@ pub struct AddMediaArgs {
     on_conflict: Option<OnConflict>,
     pending_id: Option<u64>,
     queue_id: Option<i64>,
+    /// A saved proxy's id, or `direct`; absent follows the settings.
+    proxy: Option<String>,
 }
 
 /// Adds a stream as a media download with the chosen tracks, or the default ones.
 #[tauri::command]
 pub async fn add_media(app: AppHandle, state: State<'_, AppState>, args: AddMediaArgs) -> Res<i64> {
+    ensure_proxy_password(&state.engine, args.proxy.as_deref()).await;
     let meta = pending_meta(&state, args.pending_id).unwrap_or_default();
     let hint = pending_hint(&state, args.pending_id, &args.url);
     let link = pending_link(&state, args.pending_id, &args.url);
@@ -444,6 +512,7 @@ pub async fn add_media(app: AppHandle, state: State<'_, AppState>, args: AddMedi
             start_paused: args.start_paused,
             on_conflict: args.on_conflict,
             queue_id: args.queue_id,
+            proxy: args.proxy,
         })
         .await
         .map_err(err)?;
@@ -758,8 +827,8 @@ pub fn get_settings(state: State<'_, AppState>) -> Settings {
     state.engine.settings()
 }
 
-#[tauri::command(async)]
-pub fn set_settings(
+#[tauri::command]
+pub async fn set_settings(
     app: AppHandle,
     state: State<'_, AppState>,
     settings: Settings,
@@ -768,6 +837,17 @@ pub fn set_settings(
     let saved = state.engine.set_settings(settings).map_err(err)?;
     if saved.ui.skin != before.skin || saved.ui.toolbar_style != before.toolbar_style {
         crate::skins::changed(&app);
+    }
+    // The proxies that settings now send downloads through.
+    let manual = (saved.proxy.mode == siler_core::proxy::ProxyMode::Manual)
+        .then_some(saved.proxy.manual.as_str());
+    for id in manual.into_iter().chain(
+        saved
+            .server_limits
+            .iter()
+            .filter_map(|l| l.proxy.as_deref()),
+    ) {
+        ensure_proxy_password(&state.engine, Some(id)).await;
     }
     Ok(saved)
 }

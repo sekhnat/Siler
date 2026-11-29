@@ -41,6 +41,10 @@ pub struct Extras {
     /// What happens when this download finishes, beyond what the settings say.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub on_done: Option<OnDone>,
+    /// The proxy this download chose: a saved proxy's id, or `direct`. None = the settings'
+    /// (and its site's) own way, looked at each time it runs.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub proxy: Option<String>,
 }
 
 /// What happens when one download finishes (its progress window's "Options on completion").

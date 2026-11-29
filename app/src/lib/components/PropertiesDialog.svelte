@@ -2,13 +2,14 @@
   import { t } from "../i18n";
   import { FolderOpen, Gauge, Minus, Plus } from "@lucide/svelte";
   import { open } from "@tauri-apps/plugin-dialog";
-  import { api, type Download } from "../api";
+  import { api, type Download, type ProxyPick } from "../api";
   import { STATUS_LABEL, categoryMeta } from "../categories";
   import { bytes, dateTime, limitLabel, nameFromUrl } from "../format";
   import { attempt, toasts } from "../store.svelte";
   import FileIcon from "./FileIcon.svelte";
   import Modal from "./Modal.svelte";
   import SpeedMenu from "./SpeedMenu.svelte";
+  import ProxyPicker from "./ProxyPicker.svelte";
 
   let { d, onclose, onrefresh }: { d: Download; onclose: () => void; onrefresh: () => void } = $props();
 
@@ -21,6 +22,8 @@
   let checksum = $state(d.checksum?.hex ?? "");
   // svelte-ignore state_referenced_locally
   let mirrors = $state(d.sources.slice(1).map((s) => s.url).join("\n"));
+  // svelte-ignore state_referenced_locally
+  let proxy = $state<ProxyPick>(d.proxy ?? null);
   let limitMenu = $state(false);
   let saving = $state(false);
 
@@ -116,6 +119,16 @@
             {/if}
           </div>
         </div>
+        <div class="field wide">
+          <span class="label">{t("properties-proxy")}</span>
+          <ProxyPicker
+            bind:value={proxy}
+            url={d.url}
+            label={false}
+            onchange={(v) => attempt(api.setDownloadProxy(d.id, v))}
+          />
+          {#if d.status === "downloading"}<span class="hint">{t("properties-restarts-through-the-new-proxy")}</span>{/if}
+        </div>
       </div>
     {/if}
 
@@ -185,6 +198,9 @@
     display: grid;
     grid-template-columns: 1fr 1fr;
     gap: 12px;
+  }
+  .field.wide {
+    grid-column: 1 / -1;
   }
   .stepper {
     display: flex;

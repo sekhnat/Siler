@@ -1538,9 +1538,16 @@ async fn manual_proxy_with_login() {
     let id = add(&e, url.clone());
     let d = wait_finished(&e, id).await;
     assert_eq!(d.status, Status::Failed);
+    // The proxy is named, and an empty password counts as one it refused.
     assert_eq!(
         d.error.as_deref(),
-        Some("The proxy needs a username and password")
+        Some(
+            format!(
+                "The proxy http://127.0.0.1:{} didn't accept the username and password",
+                srv.addr.port()
+            )
+            .as_str()
+        )
     );
 
     e.set_proxy_password(Some("secret".into()));

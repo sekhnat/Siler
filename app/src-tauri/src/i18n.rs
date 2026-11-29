@@ -282,7 +282,19 @@ mod tests {
             Error::NotFound,
             Error::Exists("f".into()),
             Error::FileMissing,
-            Error::ProxyAuth,
+            Error::ProxyAuth {
+                proxy: String::new(),
+                rejected: false,
+            },
+            Error::ProxyAuth {
+                proxy: "http://p:8080".into(),
+                rejected: false,
+            },
+            Error::ProxyAuth {
+                proxy: "socks5h://p:1080".into(),
+                rejected: true,
+            },
+            Error::ProxyGone,
             Error::Proxy("x".into()),
             Error::AuthRequired {
                 host: "proxy+http://p:8080".into(),

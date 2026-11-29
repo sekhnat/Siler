@@ -344,6 +344,18 @@ fn ftp_path(url: &Url) -> String {
     p.strip_prefix('/').unwrap_or(&p).to_string()
 }
 
+/// What a pooled control connection is kept under: the server, the user, and the route it
+/// was made through (so a download that chose another proxy never gets this one).
+fn pool_key(net: &Net, url: &Url) -> String {
+    let login = net.login_for(url);
+    format!(
+        "{}\n{}\n{}",
+        net.router.id(),
+        login_key(url),
+        login.as_ref().map(|l| l.username.as_str()).unwrap_or("")
+    )
+}
+
 /// Connects and logs in.
 async fn connect(net: &Net, url: &Url) -> std::result::Result<Control, OpenError> {
     let host = url
@@ -354,11 +366,7 @@ async fn connect(net: &Net, url: &Url) -> std::result::Result<Control, OpenError
         .to_string();
     let tls = url.scheme() == "ftps";
     let login = net.login_for(url);
-    let key = format!(
-        "{}\n{}",
-        login_key(url),
-        login.as_ref().map(|l| l.username.as_str()).unwrap_or("")
-    );
+    let key = pool_key(net, url);
     let proxy = net.router.ftp_proxy(url);
     let tcp = match &proxy {
         Some((at, port)) => net.dial_direct(at, *port).await,
@@ -478,12 +486,7 @@ fn to_error(e: OpenError) -> Error {
 
 /// A pooled connection when there is one (checked with a NOOP), otherwise a new one.
 async fn control(net: &Net, url: &Url) -> std::result::Result<Control, OpenError> {
-    let login = net.login_for(url);
-    let key = format!(
-        "{}\n{}",
-        login_key(url),
-        login.as_ref().map(|l| l.username.as_str()).unwrap_or("")
-    );
+    let key = pool_key(net, url);
     while let Some(mut c) = net.ftp_pool.take(&key) {
         if matches!(c.cmd("NOOP").await, Ok(r) if r.class() == 2) {
             return Ok(c);

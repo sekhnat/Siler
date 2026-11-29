@@ -41,8 +41,13 @@ pub enum Error {
         rejected: bool,
         asked: crate::Asked,
     },
-    #[error("The proxy needs a username and password")]
-    ProxyAuth,
+    /// A proxy Siler holds the login for (or that can't be asked) wants one it doesn't have, or
+    /// refused the one it has. `proxy` is its address, empty when it isn't known.
+    #[error("{}", proxy_auth_message(proxy, *rejected))]
+    ProxyAuth { proxy: String, rejected: bool },
+    /// The proxy a download chose isn't saved any more.
+    #[error("The proxy chosen for this download was removed. Choose another in Properties.")]
+    ProxyGone,
     /// The chosen proxy script couldn't answer, and connecting directly would go round it.
     #[error("The proxy script didn't work, so nothing was sent: {0}")]
     Proxy(String),
@@ -130,6 +135,14 @@ fn ftp_message(code: u16, text: &str) -> String {
         format!("{what} (FTP {code})")
     } else {
         format!("{what}: {text} (FTP {code})")
+    }
+}
+
+fn proxy_auth_message(proxy: &str, rejected: bool) -> String {
+    match (proxy.is_empty(), rejected) {
+        (true, _) => "The proxy needs a username and password".to_string(),
+        (false, true) => format!("The proxy {proxy} didn't accept the username and password"),
+        (false, false) => format!("The proxy {proxy} needs a username and password"),
     }
 }
 
@@ -228,7 +241,16 @@ impl Error {
                 };
                 (code, vec![("host", proxy.unwrap_or(host).to_string())])
             }
-            Error::ProxyAuth => ("proxy-auth", vec![]),
+            Error::ProxyAuth { proxy, .. } if proxy.is_empty() => ("proxy-auth", vec![]),
+            Error::ProxyAuth { proxy, rejected } => (
+                if *rejected {
+                    "proxy-login-rejected"
+                } else {
+                    "proxy-login-required"
+                },
+                vec![("host", proxy.clone())],
+            ),
+            Error::ProxyGone => ("proxy-gone", vec![]),
             Error::Proxy(why) => ("proxy-script", vec![("why", why.clone())]),
             Error::Ftp(code, text) if text.is_empty() => {
                 ("ftp-bare", vec![("code", code.to_string())])
@@ -377,5 +399,34 @@ mod tests {
         assert!(Error::Busy(503, None).is_transient());
         assert!(!Error::Http(404).is_transient());
         assert!(!Error::DiskFull.is_transient());
+    }
+
+    #[test]
+    fn a_proxy_that_wants_a_login_is_named() {
+        let err = |proxy: &str, rejected| Error::ProxyAuth {
+            proxy: proxy.into(),
+            rejected,
+        };
+        assert_eq!(
+            err("", false).to_string(),
+            "The proxy needs a username and password"
+        );
+        assert_eq!(
+            err("http://p:8080", false).to_string(),
+            "The proxy http://p:8080 needs a username and password"
+        );
+        assert_eq!(
+            err("socks5h://p:1080", true).to_string(),
+            "The proxy socks5h://p:1080 didn't accept the username and password"
+        );
+        // The app shows these in its own language, from the same texts as a 401's.
+        assert_eq!(err("", false).code_args().0, "proxy-auth");
+        let (code, args) = err("http://p:8080", true).code_args();
+        assert_eq!(code, "proxy-login-rejected");
+        assert_eq!(args, vec![("host", "http://p:8080".to_string())]);
+        assert_eq!(
+            err("http://p:8080", false).code_args().0,
+            "proxy-login-required"
+        );
     }
 }

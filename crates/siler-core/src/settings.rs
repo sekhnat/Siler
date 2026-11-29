@@ -50,6 +50,9 @@ pub struct ServerLimit {
     /// Connections each new download from it gets; 0 = the general setting.
     #[serde(default)]
     pub per_download: u8,
+    /// The proxy its downloads use: a saved proxy's id, or `direct`; none = the settings'.
+    #[serde(default)]
+    pub proxy: Option<String>,
 }
 
 impl ServerLimit {
@@ -59,6 +62,7 @@ impl ServerLimit {
             && self.speed_limit == 0
             && self.downloads == 0
             && self.per_download == 0
+            && self.proxy.is_none()
     }
 }
 
@@ -457,6 +461,18 @@ impl Settings {
             .clamp(1, 32)
     }
 
+    /// The proxy chosen for downloads from `host` (most specific site rule that has one):
+    /// a saved proxy's id or `direct`; none when the settings' own way applies.
+    pub fn server_proxy(&self, host: &str) -> Option<&str> {
+        let host = server_host(host);
+        self.server_limits
+            .iter()
+            .filter(|l| l.proxy.is_some())
+            .filter(|l| host == l.host || host.ends_with(&format!(".{}", l.host)))
+            .max_by_key(|l| l.host.len())
+            .and_then(|l| l.proxy.as_deref())
+    }
+
     /// Remembers (or, with 0, forgets) the speed limit for downloads from `host`.
     pub fn remember_speed_limit(&mut self, host: &str, bytes_per_sec: u64) {
         let host = server_host(host);
@@ -471,6 +487,7 @@ impl Settings {
                 speed_limit: bytes_per_sec,
                 downloads: 0,
                 per_download: 0,
+                proxy: None,
             }),
             None => {}
         }
@@ -500,10 +517,17 @@ impl Settings {
         self.http2_connections_per_server = self
             .http2_connections_per_server
             .min(crate::net::MAX_H2_SLOTS);
+        self.proxy.normalize();
         let mut hosts = HashSet::new();
+        let proxy = &self.proxy;
         self.server_limits = std::mem::take(&mut self.server_limits)
             .into_iter()
             .filter_map(|mut l| {
+                l.proxy = l
+                    .proxy
+                    .take()
+                    .map(|p| p.trim().to_string())
+                    .filter(|p| !p.is_empty() && !proxy.is_gone(p));
                 l.host = server_host(&l.host);
                 l.connections = l.connections.min(128);
                 l.downloads = l.downloads.min(20);
@@ -736,5 +760,71 @@ mod tests {
             (4, 0, 0)
         );
         assert_eq!(s.max_downloads_per_server, 0);
+    }
+
+    #[test]
+    fn settings_saved_before_saved_proxies_still_load() {
+        let s: Settings = serde_json::from_str(
+            r#"{"proxy":{"mode":"manual","scheme":"socks5","host":"p.lan","port":1080,"username":"me"},
+                "server_limits":[{"host":"example.com","connections":4}]}"#,
+        )
+        .unwrap();
+        assert_eq!(s.server_limits[0].proxy, None);
+        let s = s.normalized();
+        assert_eq!(s.proxy.proxies.len(), 1);
+        assert_eq!(s.proxy.proxies[0].id, "proxy");
+        assert_eq!(s.proxy.manual, "proxy");
+        assert_eq!(s.proxy.host, "p.lan");
+        // And saved again, an older Siler reads the same manual proxy.
+        let again: Settings = serde_json::from_str(&serde_json::to_string(&s).unwrap()).unwrap();
+        assert_eq!(again.normalized(), s);
+    }
+
+    #[test]
+    fn a_site_picks_its_proxy_and_the_most_specific_rule_wins() {
+        let mut s = Settings::default();
+        s.proxy.proxies = vec![
+            crate::proxy::SavedProxy {
+                id: "a".into(),
+                host: "a.lan".into(),
+                ..Default::default()
+            },
+            crate::proxy::SavedProxy {
+                id: "b".into(),
+                host: "b.lan".into(),
+                ..Default::default()
+            },
+        ];
+        s.server_limits = vec![
+            ServerLimit {
+                host: "example.com".into(),
+                proxy: Some("a".into()),
+                ..Default::default()
+            },
+            ServerLimit {
+                host: "cdn.example.com".into(),
+                proxy: Some(crate::proxy::PICK_DIRECT.into()),
+                ..Default::default()
+            },
+            // Limits only: no say about the proxy.
+            ServerLimit {
+                host: "files.example.com".into(),
+                connections: 2,
+                ..Default::default()
+            },
+            ServerLimit {
+                host: "gone.example".into(),
+                proxy: Some("removed".into()),
+                ..Default::default()
+            },
+        ];
+        let s = s.normalized();
+        // A rule that only named a proxy that doesn't exist says nothing and goes.
+        assert_eq!(s.server_limits.len(), 3);
+        assert_eq!(s.server_proxy("https://example.com/x"), Some("a"));
+        assert_eq!(s.server_proxy("https://files.example.com/x"), Some("a"));
+        assert_eq!(s.server_proxy("https://cdn.example.com/x"), Some("direct"));
+        assert_eq!(s.server_proxy("https://other.org/x"), None);
+        assert_eq!(s.server_proxy("https://notexample.com/x"), None);
     }
 }

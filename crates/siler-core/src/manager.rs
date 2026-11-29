@@ -53,7 +53,11 @@ pub(crate) struct Inner {
     pub(crate) net: Arc<Net>,
     /// What busy servers said, shared by their downloads.
     gates: Arc<HostGates>,
-    proxy_password: Mutex<Option<String>>,
+    /// The saved proxies' passwords (from the keyring), by the proxy's id.
+    proxy_passwords: Mutex<HashMap<String, String>>,
+    /// The way out for each proxy a download or site picked (a saved proxy's id, or
+    /// `direct`), made when first needed. They share `net`'s clients and logins.
+    views: Mutex<HashMap<String, Arc<Net>>>,
     settings: RwLock<Settings>,
     pub(crate) global: Arc<RateLimiter>,
     state: Mutex<State>,
@@ -258,6 +262,35 @@ impl Engine {
             .normalized())
     }
 
+    /// The saved proxies with a login that something uses: Manual mode, a site's rule, or a
+    /// download that isn't finished. Their passwords are what the app fetches from the
+    /// keyring before [`Engine::open_with_passwords`], so that starting Siler asks the
+    /// keyring for nothing it doesn't need.
+    pub fn peek_proxies_in_use(data_dir: impl AsRef<Path>) -> Result<Vec<String>> {
+        let path = data_dir.as_ref().join("siler.db");
+        if !path.exists() {
+            return Ok(Vec::new());
+        }
+        let store = Store::open(&path)?;
+        let s = store.load_settings()?.unwrap_or_default().normalized();
+        let mut ids = std::collections::BTreeSet::new();
+        if s.proxy.mode == crate::proxy::ProxyMode::Manual {
+            ids.insert(s.proxy.manual.clone());
+        }
+        ids.extend(s.server_limits.iter().filter_map(|l| l.proxy.clone()));
+        ids.extend(
+            store
+                .load_all()?
+                .into_iter()
+                .filter(|r| r.status != Status::Completed)
+                .filter_map(|r| r.extras.proxy),
+        );
+        Ok(ids
+            .into_iter()
+            .filter(|id| s.proxy.saved(id).is_some_and(|p| p.needs_password()))
+            .collect())
+    }
+
     /// Like [`Engine::open`], with the password of the manual proxy.
     ///
     /// `ffmpeg` is checked before any download is resumed: a media download picked up at start
@@ -265,6 +298,20 @@ impl Engine {
     pub fn open_with(
         data_dir: impl AsRef<Path>,
         proxy_password: Option<String>,
+        ffmpeg: Option<PathBuf>,
+    ) -> Result<Engine> {
+        let passwords = proxy_password
+            .into_iter()
+            .map(|p| (String::new(), p))
+            .collect();
+        Self::open_with_passwords(data_dir, passwords, ffmpeg)
+    }
+
+    /// Like [`Engine::open_with`], with the password of each saved proxy that has one, by
+    /// the proxy's id. An empty id stands for whichever proxy Manual mode uses.
+    pub fn open_with_passwords(
+        data_dir: impl AsRef<Path>,
+        mut passwords: HashMap<String, String>,
         ffmpeg: Option<PathBuf>,
     ) -> Result<Engine> {
         use std::os::unix::fs::PermissionsExt;
@@ -303,7 +350,11 @@ impl Engine {
             }
         }
 
-        let net = Arc::new(Net::new(&settings.proxy, proxy_password.as_deref())?);
+        if let Some(pw) = passwords.remove("") {
+            passwords.insert(settings.proxy.manual.clone(), pw);
+        }
+        let manual_password = passwords.get(&settings.proxy.manual).cloned();
+        let net = Arc::new(Net::new(&settings.proxy, manual_password.as_deref())?);
         net.set_h2_slots(settings.http2_connections_per_server);
         *net.known_hosts.write().unwrap() = Some(dir.join("known_hosts"));
         let quota = Quota::new(store.load_value("quota")?.as_deref());
@@ -312,7 +363,8 @@ impl Engine {
             store: Mutex::new(store),
             net,
             gates: Default::default(),
-            proxy_password: Mutex::new(proxy_password),
+            proxy_passwords: Mutex::new(passwords),
+            views: Mutex::default(),
             global: Arc::new(RateLimiter::new(settings.global_speed_limit)),
             settings: RwLock::new(settings),
             state: Mutex::new(State {
@@ -398,8 +450,7 @@ impl Engine {
         }
         *self.inner.settings.write().unwrap() = new.clone();
         if old.proxy != new.proxy {
-            let pw = self.inner.proxy_password.lock().unwrap().clone();
-            self.inner.net.configure(&new.proxy, pw.as_deref());
+            self.inner.proxy_changed(&new.proxy);
         }
         self.inner
             .net
@@ -463,9 +514,20 @@ impl Engine {
 
     /// Asks the server about `url` and suggests a filename and folder, without adding anything.
     pub async fn probe(&self, url: &str, meta: &RequestMeta) -> Result<ProbeResult> {
+        self.probe_via(url, meta, None).await
+    }
+
+    /// [`Engine::probe`] through the proxy a download would pick (see [`NewDownload::proxy`]).
+    pub async fn probe_via(
+        &self,
+        url: &str,
+        meta: &RequestMeta,
+        proxy: Option<&str>,
+    ) -> Result<ProbeResult> {
         let s = self.settings();
         let url = self.inner.strip_login(url)?;
-        let mut p = probe::probe(&self.inner.net, &url, meta, &s.user_agent).await?;
+        let net = self.inner.net_for(proxy, &url)?;
+        let mut p = probe::probe(&net, &url, meta, &s.user_agent).await?;
         p.category = s.category_for(&p.filename);
         p.dir = s.category_dir(p.category);
         (p.exists, p.suggested) = self.name_status(&p.dir, &p.filename);
@@ -487,6 +549,17 @@ impl Engine {
         let exists =
             taken(name) || dir.join(name).exists() || filename::part_path(dir, name).exists();
         (exists, filename::unique_name(dir, name, taken))
+    }
+
+    /// The proxy a new download chose, if it names one that is saved (or `direct`).
+    fn chosen_proxy(&self, pick: Option<&str>) -> Result<Option<String>> {
+        let Some(pick) = pick.map(str::trim).filter(|p| !p.is_empty()) else {
+            return Ok(None);
+        };
+        if self.settings().proxy.is_gone(pick) {
+            return Err(Error::ProxyGone);
+        }
+        Ok(Some(pick.to_string()))
     }
 
     pub fn add(&self, nd: NewDownload) -> Result<i64> {
@@ -520,6 +593,7 @@ impl Engine {
             pieces: nd.pieces.clone().filter(|_| nd.zip_entry.is_none()),
             zip_entry: nd.zip_entry.clone(),
             link: nd.link.clone(),
+            proxy: self.chosen_proxy(nd.proxy.as_deref())?,
             ..Default::default()
         };
         let category = nd
@@ -1168,12 +1242,28 @@ impl Engine {
         trial.check(&url).await
     }
 
+    /// Whether the password of saved proxy `id` is known.
+    pub fn has_proxy_password(&self, id: &str) -> bool {
+        self.inner.proxy_passwords.lock().unwrap().contains_key(id)
+    }
+
     /// The password for the manual proxy (from the keyring); applies immediately.
     pub fn set_proxy_password(&self, password: Option<String>) {
-        *self.inner.proxy_password.lock().unwrap() = password.clone();
-        self.inner
-            .net
-            .configure(&self.settings().proxy, password.as_deref());
+        let manual = self.settings().proxy.manual;
+        self.set_saved_proxy_password(&manual, password);
+    }
+
+    /// The password for the saved proxy `id` (from the keyring); applies immediately.
+    pub fn set_saved_proxy_password(&self, id: &str, password: Option<String>) {
+        {
+            let mut all = self.inner.proxy_passwords.lock().unwrap();
+            match password.filter(|p| !p.is_empty()) {
+                Some(p) => all.insert(id.to_string(), p),
+                None => all.remove(id),
+            };
+        }
+        let proxy = self.settings().proxy;
+        self.inner.proxy_changed_for(&proxy, id);
     }
 
     /// Renames a download or moves it to another folder, together with its file
@@ -1346,6 +1436,39 @@ impl Engine {
         Ok(removed.len())
     }
 
+    /// Changes the proxy a download goes through: a saved proxy's id, or `direct`; none
+    /// follows the settings (and its site's rule). A download that is running starts again
+    /// through the new one.
+    pub async fn set_download_proxy(&self, id: i64, proxy: Option<String>) -> Result<()> {
+        let proxy = self.chosen_proxy(proxy.as_deref())?;
+        {
+            let st = self.inner.state();
+            let rec = st.records.get(&id).ok_or(Error::NotFound)?;
+            if rec.status == Status::Completed {
+                return Err(Error::Protocol("This download has already finished".into()));
+            }
+            if rec.kind == JobKind::Stream {
+                return Err(Error::Protocol(
+                    "A stream recorded through FFmpeg can't use a proxy".into(),
+                ));
+            }
+            if rec.extras.proxy == proxy {
+                return Ok(());
+            }
+        }
+        let was_running = self.stop_and_wait(id).await;
+        let changed: Result<()> = (|| {
+            let mut st = self.inner.state();
+            let rec = st.records.get_mut(&id).ok_or(Error::NotFound)?;
+            rec.extras.proxy = proxy;
+            self.inner.persist_and_emit(rec, None)
+        })();
+        if was_running {
+            let _ = self.resume(id);
+        }
+        changed
+    }
+
     /// What happens when the download finishes; `None` = what the settings say.
     pub fn set_on_done(&self, id: i64, on_done: Option<crate::extras::OnDone>) -> Result<()> {
         let mut st = self.inner.state();
@@ -1381,6 +1504,17 @@ impl Engine {
         meta: &RequestMeta,
         hint: Option<&SourceHint>,
     ) -> Result<MediaProbe> {
+        self.probe_media_via(url, meta, hint, None).await
+    }
+
+    /// [`Engine::probe_media`] through the proxy a download would pick.
+    pub async fn probe_media_via(
+        &self,
+        url: &str,
+        meta: &RequestMeta,
+        hint: Option<&SourceHint>,
+        proxy: Option<&str>,
+    ) -> Result<MediaProbe> {
         if media::stream::is_stream_url(url) {
             media::stream::parse_stream_url(url)?;
             return Ok(media::stream_view(
@@ -1398,7 +1532,7 @@ impl Engine {
             count: None,
         };
         let http = Http::new(
-            self.inner.net.clone(),
+            self.inner.net_for(proxy, url.as_str())?,
             &url,
             meta.clone(),
             &s.user_agent,
@@ -1434,7 +1568,7 @@ impl Engine {
             count: None,
         };
         let http = Http::new(
-            self.inner.net.clone(),
+            self.inner.net_for(nd.proxy.as_deref(), url.as_str())?,
             &url,
             nd.meta.clone(),
             &s.user_agent,
@@ -1501,6 +1635,7 @@ impl Engine {
         };
         self.insert_media(MediaInsert {
             link: nd.link.clone(),
+            proxy: self.chosen_proxy(nd.proxy.as_deref())?,
             url,
             final_url,
             dir,
@@ -1568,6 +1703,7 @@ impl Engine {
         };
         self.insert_media(MediaInsert {
             link: nd.link.clone(),
+            proxy: None,
             final_url: url.clone(),
             url,
             dir,
@@ -1594,6 +1730,7 @@ impl Engine {
             kind,
             media: mrec,
             link,
+            proxy,
         } = m;
         let s = self.settings();
         let mut st = self.inner.state();
@@ -1640,6 +1777,7 @@ impl Engine {
             media: Some(mrec),
             extras: Extras {
                 link,
+                proxy,
                 ..Default::default()
             },
             traffic: Traffic::default(),
@@ -1844,9 +1982,20 @@ impl Engine {
 
     /// Lists the files inside a ZIP archive on a server, with range requests.
     pub async fn zip_list(&self, url: &str, meta: &RequestMeta) -> Result<zip::ZipListing> {
+        self.zip_list_via(url, meta, None).await
+    }
+
+    /// [`Engine::zip_list`] through the proxy a download would pick.
+    pub async fn zip_list_via(
+        &self,
+        url: &str,
+        meta: &RequestMeta,
+        proxy: Option<&str>,
+    ) -> Result<zip::ZipListing> {
         let s = self.settings();
         let url = self.inner.strip_login(url)?;
-        let p = probe::probe(&self.inner.net, &url, meta, &s.user_agent).await?;
+        let net = self.inner.net_for(proxy, &url)?;
+        let p = probe::probe(&net, &url, meta, &s.user_agent).await?;
         let Some(size) = p.total_size.filter(|_| p.resumable) else {
             return Err(Error::Protocol(
                 "This server can't show what's inside the archive; download the whole archive instead."
@@ -1854,14 +2003,7 @@ impl Engine {
             ));
         };
         let get = |start: u64, len: u64| {
-            probe::fetch_range(
-                &self.inner.net,
-                &p.final_url,
-                &p.final_meta,
-                &s.user_agent,
-                start,
-                len,
-            )
+            probe::fetch_range(&net, &p.final_url, &p.final_meta, &s.user_agent, start, len)
         };
         let tail_len = size.min(zip::TAIL);
         let tail_start = size - tail_len;
@@ -2167,6 +2309,7 @@ impl Inner {
             zip_path: r.extras.zip_entry.as_ref().map(|z| z.path.clone()),
             command: r.extras.command.clone(),
             on_done: r.extras.on_done.clone(),
+            proxy: r.extras.proxy.clone(),
             traffic: run.map_or(r.traffic, Running::traffic).measured(),
             protocol: run.and_then(Running::protocol),
         }
@@ -2248,6 +2391,71 @@ impl Inner {
     }
 
     /// Moves `user:password@` from a URL into the login for its server.
+    /// The password saved for proxy `id`.
+    fn proxy_password(&self, id: &str) -> Option<String> {
+        self.proxy_passwords.lock().unwrap().get(id).cloned()
+    }
+
+    /// The way out for a download that picked `pick` (a saved proxy's id, or `direct`);
+    /// without a pick, the one its site's rule picks, else the settings' own.
+    ///
+    /// A proxy that was removed since is an error: the download never goes another way
+    /// than the one chosen.
+    pub(crate) fn net_for(&self, pick: Option<&str>, url: &str) -> Result<Arc<Net>> {
+        let mut views = self.views.lock().unwrap();
+        let s = self.settings();
+        let Some(pick) = pick.or_else(|| s.server_proxy(url)) else {
+            return Ok(self.net.clone());
+        };
+        if let Some(view) = views.get(pick) {
+            return Ok(view.clone());
+        }
+        let router = crate::proxy::router::Router::default();
+        if pick == crate::proxy::PICK_DIRECT {
+            let none = crate::proxy::ProxySettings {
+                mode: crate::proxy::ProxyMode::None,
+                ..Default::default()
+            };
+            router.configure(&none, None);
+        } else {
+            let proxy = s.proxy.saved(pick).ok_or(Error::ProxyGone)?;
+            let password = self.proxy_password(pick);
+            router.configure(&s.proxy.through(proxy), password.as_deref());
+        }
+        let view = Arc::new(self.net.through(router));
+        views.insert(pick.to_string(), view.clone());
+        Ok(view)
+    }
+
+    /// The proxy settings changed: the settings' own way and the views follow (a download
+    /// that is running keeps its view, now routed by the new settings).
+    fn proxy_changed(&self, proxy: &crate::proxy::ProxySettings) {
+        let manual = self.proxy_password(&proxy.manual);
+        self.net.configure(proxy, manual.as_deref());
+        let mut views = self.views.lock().unwrap();
+        views.retain(|pick, view| match proxy.saved(pick) {
+            Some(p) => {
+                view.configure(&proxy.through(p), self.proxy_password(pick).as_deref());
+                true
+            }
+            None => pick == crate::proxy::PICK_DIRECT,
+        });
+    }
+
+    /// The password of proxy `id` changed.
+    fn proxy_changed_for(&self, proxy: &crate::proxy::ProxySettings, id: &str) {
+        let Some(saved) = proxy.saved(id) else {
+            return;
+        };
+        let password = self.proxy_password(id);
+        if proxy.manual == id {
+            self.net.configure(proxy, password.as_deref());
+        }
+        if let Some(view) = self.views.lock().unwrap().get(id) {
+            view.configure(&proxy.through(saved), password.as_deref());
+        }
+    }
+
     pub(crate) fn strip_login(&self, url: &str) -> Result<String> {
         let mut u = probe::parse_url(url)?;
         self.net.take_userinfo(&mut u);
@@ -2598,7 +2806,10 @@ impl Inner {
             return;
         };
         let s = self.settings();
-        let result = probe::probe(&self.net, &rec.url, &rec.meta, &s.user_agent).await;
+        let result = match self.net_for(rec.extras.proxy.as_deref(), &rec.url) {
+            Ok(net) => probe::probe(&net, &rec.url, &rec.meta, &s.user_agent).await,
+            Err(e) => Err(e),
+        };
         let mut changed = false;
         {
             let mut st = self.state();
@@ -2841,6 +3052,7 @@ impl Inner {
         rec: &Record,
         s: &Settings,
     ) -> Result<Option<ProbeResult>> {
+        let net = self.net_for(rec.extras.proxy.as_deref(), &rec.url)?;
         let mut attempt = 0;
         // The probe can't say which server refused it after redirects: the one it reached
         // last time, else the one asked.
@@ -2859,7 +3071,7 @@ impl Inner {
                 None => None,
             };
             let r = tokio::select! {
-                r = probe::probe(&self.net, &rec.url, &rec.meta, &s.user_agent) => r,
+                r = probe::probe(&net, &rec.url, &rec.meta, &s.user_agent) => r,
                 _ = run.cancel.cancelled() => return Ok(None),
             };
             drop(pass);
@@ -2904,6 +3116,7 @@ impl Inner {
             .cloned()
             .ok_or(Error::NotFound)?;
         let s = self.settings();
+        let net = self.net_for(rec.extras.proxy.as_deref(), &rec.url)?;
 
         // "Keep anyway" after a checksum mismatch: the data is all there, publish it as it is.
         if rec.extras.accept_unverified
@@ -2952,7 +3165,7 @@ impl Inner {
                     Some(d) => d,
                     None => {
                         let head = tokio::select! {
-                            r = probe::fetch_range(&self.net, &probe.final_url, &probe.final_meta, &s.user_agent, z.header_offset, 30) => r?,
+                            r = probe::fetch_range(&net, &probe.final_url, &probe.final_meta, &s.user_agent, z.header_offset, 30) => r?,
                             _ = run.cancel.cancelled() => return Ok(Outcome::Stopped),
                         };
                         zip::data_offset(&head, z.header_offset).map_err(Error::Protocol)?
@@ -3035,7 +3248,7 @@ impl Inner {
         let ranged = probe.resumable && total.is_some();
         let primary = Url::parse(&probe.final_url).map_err(|e| Error::InvalidUrl(e.to_string()))?;
         let sources = self
-            .probe_mirrors(run, &rec, &mut extras, primary, total, ranged, &s)
+            .probe_mirrors(&net, run, &rec, &mut extras, primary, total, ranged, &s)
             .await;
         if run.cancel.is_cancelled() {
             return Ok(Outcome::Stopped);
@@ -3115,7 +3328,7 @@ impl Inner {
         };
 
         let t = Arc::new(Transfer {
-            net: self.net.clone(),
+            net: net.clone(),
             sources: sources.clone(),
             base,
             meta: probe.final_meta.clone(),
@@ -3275,6 +3488,7 @@ impl Inner {
     #[allow(clippy::too_many_arguments)]
     async fn probe_mirrors(
         &self,
+        net: &Arc<Net>,
         run: &Running,
         rec: &Record,
         extras: &mut Extras,
@@ -3303,7 +3517,7 @@ impl Inner {
             user_agent: rec.meta.user_agent.clone(),
             ..Default::default()
         };
-        let net = self.net.clone();
+        let net = net.clone();
         let checks = extras.mirrors.iter().map(|m| {
             let (net, meta, url, ua) = (
                 net.clone(),
@@ -3394,7 +3608,7 @@ impl Inner {
     ) -> Result<Outcome> {
         let url = Url::parse(&probe.final_url).map_err(|e| Error::InvalidUrl(e.to_string()))?;
         let http = Http::new(
-            self.net.clone(),
+            self.net_for(rec.extras.proxy.as_deref(), &rec.url)?,
             &url,
             probe.final_meta.clone(),
             &s.user_agent,
@@ -3420,6 +3634,7 @@ impl Inner {
                 let mut nd = f.to_download(Some(&base));
                 nd.queue_id = Some(rec.queue_id);
                 nd.meta.user_agent = rec.meta.user_agent.clone();
+                nd.proxy = rec.extras.proxy.clone();
                 nd
             })
             .collect();
@@ -3759,6 +3974,7 @@ impl Inner {
 /// A media download about to be added.
 struct MediaInsert {
     link: crate::LinkSource,
+    proxy: Option<String>,
     url: Url,
     final_url: Url,
     dir: PathBuf,

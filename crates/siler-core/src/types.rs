@@ -159,6 +159,9 @@ pub struct NewDownload {
     pub zip_entry: Option<crate::extras::ZipEntry>,
     /// Where the link came from, to find it again when it expires.
     pub link: crate::LinkSource,
+    /// The proxy it goes through: a saved proxy's id, or `direct`; the settings' own way
+    /// (and its site's rule) when absent.
+    pub proxy: Option<String>,
 }
 
 /// Changes to an existing download.
@@ -239,6 +242,9 @@ pub struct DownloadInfo {
     pub command: Option<crate::extras::CommandResult>,
     /// What happens when it finishes, beyond what the settings say.
     pub on_done: Option<crate::extras::OnDone>,
+    /// The proxy it chose: a saved proxy's id, or `direct`; none = the settings' own way.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub proxy: Option<String>,
     /// What it cost on the network beyond its own bytes (see [`Traffic`]).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub traffic: Option<Traffic>,

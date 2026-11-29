@@ -146,7 +146,29 @@ export interface ProxySettings {
   script: string;
   ftp_host: string;
   ftp_port: number;
+  /** The proxies saved in Settings; Manual mode uses the one `manual` names. */
+  proxies: SavedProxy[];
+  /** The id of the saved proxy Manual mode uses; empty when none. */
+  manual: string;
 }
+
+/** A proxy the user saved. Its password is in the keyring, under its id. */
+export interface SavedProxy {
+  /** Stays the same when the rest is edited. */
+  id: string;
+  name: string;
+  scheme: ProxyScheme;
+  host: string;
+  port: number;
+  username: string;
+}
+
+/**
+ * Which proxy a download or a site uses: a saved proxy's id, `direct` for none, or null for
+ * the way the settings say.
+ */
+export type ProxyPick = string | null;
+export const PROXY_DIRECT = "direct";
 
 /** Which way an address goes, and why. */
 export interface ProxyCheck {
@@ -176,6 +198,8 @@ export interface ServerLimit {
   downloads: number;
   /** Connections each new download from it gets; 0 = the general setting. */
   per_download: number;
+  /** The proxy its downloads use; null = the settings'. */
+  proxy: ProxyPick;
 }
 
 export interface SavedLogin {
@@ -253,6 +277,8 @@ export interface Download {
   command: CommandResult | null;
   /** What happens when it finishes, beyond what the settings say. */
   on_done: OnDone | null;
+  /** The proxy it chose; null = the settings' (and its site's). */
+  proxy?: ProxyPick;
   traffic?: Traffic;
   /** The HTTP version its own server answers over (1 or 2), while it runs. */
   protocol?: number;
@@ -528,6 +554,7 @@ export interface MediaArgs {
   onConflict?: OnConflict | null;
   pendingId?: number | null;
   queueId?: number | null;
+  proxy?: ProxyPick;
 }
 
 export type EngineEvent =
@@ -690,6 +717,7 @@ export interface AddArgs {
   checksum?: string | null;
   /** Absent keeps the mirrors that came with the item. */
   mirrors?: string[] | null;
+  proxy?: ProxyPick;
 }
 
 export interface ZipPick {
@@ -700,15 +728,18 @@ export interface ZipPick {
   pendingId?: number | null;
   queueId?: number | null;
   startPaused?: boolean;
+  proxy?: ProxyPick;
 }
 
 export const api = {
   startupError: () => invoke<string | null>("startup_error"),
   list: () => invoke<Download[]>("list_downloads"),
-  probe: (url: string, pendingId?: number | null) => invoke<ProbeResult>("probe_url", { url, pendingId }),
+  probe: (url: string, pendingId?: number | null, proxy: ProxyPick = null) =>
+    invoke<ProbeResult>("probe_url", { url, pendingId, proxy }),
   nameStatus: (dir: string, name: string) => invoke<{ exists: boolean; suggested: string }>("name_status", { dir, name }),
   add: (args: AddArgs) => invoke<number>("add_download", { args }),
-  probeMedia: (url: string, pendingId?: number | null) => invoke<MediaProbe>("probe_media", { url, pendingId }),
+  probeMedia: (url: string, pendingId?: number | null, proxy: ProxyPick = null) =>
+    invoke<MediaProbe>("probe_media", { url, pendingId, proxy }),
   addMedia: (args: MediaArgs) => invoke<number>("add_media", { args }),
   mediaDiagnostics: () => invoke<FfmpegStatus>("media_diagnostics"),
   pending: () => invoke<Pending[]>("pending_adds"),
@@ -785,8 +816,11 @@ export const api = {
   keyringAvailable: () => invoke<boolean>("keyring_available"),
   proxyStatus: () => invoke<ProxyRoute>("proxy_status"),
   checkProxy: (settings: ProxySettings, url: string) => invoke<ProxyCheck>("check_proxy", { settings, url }),
-  setProxyPassword: (password: string | null) => invoke<void>("set_proxy_password", { password }),
-  proxyPasswordSaved: () => invoke<boolean>("proxy_password_saved"),
+  setProxyPassword: (id: string, password: string | null) => invoke<void>("set_proxy_password", { id, password }),
+  /** The saved proxies that have a password in the keyring. */
+  savedProxyPasswords: () => invoke<string[]>("saved_proxy_passwords"),
+  forgetProxyPassword: (id: string) => invoke<void>("forget_proxy_password", { id }),
+  setDownloadProxy: (id: number, proxy: ProxyPick) => invoke<void>("set_download_proxy", { id, proxy }),
   importList: (path: string) => invoke<number>("import_list", { path }),
   exportList: (path: string, ids: number[], format: ListFormat, includeCookies: boolean) =>
     invoke<void>("export_list", { path, ids, format, includeCookies }),
@@ -797,7 +831,8 @@ export const api = {
   fileDigests: (id: number) => invoke<{ algo: string; hex: string }[]>("file_digests", { id }),
   setChecksum: (id: number, checksum: string | null) => invoke<void>("set_checksum", { id, checksum }),
   setMirrors: (id: number, urls: string[]) => invoke<void>("set_mirrors", { id, urls }),
-  zipList: (url: string, pendingId?: number | null) => invoke<ZipListing>("zip_list", { url, pendingId }),
+  zipList: (url: string, pendingId?: number | null, proxy: ProxyPick = null) =>
+    invoke<ZipListing>("zip_list", { url, pendingId, proxy }),
   addZipEntries: (pick: ZipPick) => invoke<number>("add_zip_entries", { pick }),
   quotaStatus: () => invoke<QuotaStatus>("quota_status"),
   ignoreQuota: () => invoke<QuotaStatus>("ignore_quota"),

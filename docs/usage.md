@@ -109,12 +109,17 @@ Like IDM, a download you start gets a small window of its own (Settings → Gene
 
 - **Proxy** (Settings → Network):
   - **None**, **System** (environment variables, or the KDE or GNOME settings, including their proxy script or automatic detection), **Manual**, **Script** or **Detect**.
-  - **Manual:** an HTTP, HTTPS, SOCKS4, SOCKS4a or SOCKS5 proxy with an optional login, and addresses that go around it (`example.com`, `*.example.com`, `10.0.0.0/8`, `<local>` for names without a dot). An optional **FTP proxy** takes `ftp://` downloads, logging in as `user@server`.
+  - **Manual:** one of your **saved proxies** (below), and addresses that go around it (`example.com`, `*.example.com`, `10.0.0.0/8`, `<local>` for names without a dot). An optional **FTP proxy** takes `ftp://` downloads, logging in as `user@server`.
   - **Script:** the address or file of a proxy auto-config (PAC) script. Each address, and each redirect, goes where the script says, trying its proxies in order; a proxy that doesn't answer is skipped for five minutes. If the script can't be read or run, downloads stop rather than going around the proxy. Addresses on this computer always connect directly.
   - **Detect:** Siler asks the network for a script (WPAD): first the one the DHCP server named (NetworkManager keeps it), then `http://wpad.<domain>/wpad.dat` for the network's domains. It never asks under a public suffix such as `co.uk`. Without a script it connects directly. Use it only on networks you trust.
   - Scripts run in `siler-pac`, a separate helper with limits on time and memory; the script can't reach the network or your files.
   - **Test with an address** shows which proxy an address goes through, and why.
-  - A login saved for the manual proxy is never sent to a proxy that a script chose.
+  - A login saved for a proxy is never sent to a proxy that a script chose.
+- **Saved proxies** (Settings → Network): any number of HTTP, HTTPS, SOCKS4, SOCKS4a or SOCKS5 proxies, each with a name and an optional login. Passwords are kept in the desktop keyring.
+  - **Per download:** the Add window, the window for several links and a download's Properties have a **Proxy** menu (it shows once a proxy is saved). **Default** follows the settings, or the site's proxy; **No proxy** connects directly; or choose a saved proxy. The choice stays with the download, through restarts and downloading it again. Changing it for a running download starts that download again through the new proxy.
+  - **Per site:** Settings → Sites has a Proxy column, for downloads from that site (including those a browser adds without a window). The most specific rule wins, and a choice made for one download wins over it.
+  - A download that chose a proxy never goes any other way: if the proxy is down, or doesn't accept the login, it fails and says so. If the proxy was removed from the list, choose another in Properties.
+  - Streams recorded through FFmpeg (`rtmp://`, `mms://`) don't use a proxy.
 - **Logins:** when a server or a proxy asks for a username and password, Siler asks once and can save the login in the desktop keyring. `user:password@` in a link works too. FTP and SFTP logins are kept apart from a site's web login. A login belongs to the scheme, server and port it was given for, so an https login never goes to http.
   - **Basic** and **Digest**.
   - **NTLM** (NTLMv2, with channel binding over https): enter a Windows account as `DOMAIN\user`. A refused password is tried once, not again on every connection, so a wrong one doesn't lock the account. Over plain http, the login window warns that others on the network could misuse a Windows login.

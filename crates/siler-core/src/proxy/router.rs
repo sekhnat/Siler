@@ -2,6 +2,7 @@
 
 use std::collections::HashMap;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 use url::Url;
@@ -29,7 +30,11 @@ struct Setup {
     own_logins: Vec<(Proxy, Arc<HostAuth>)>,
 }
 
+/// Tells routers apart (see [`Router::id`]).
+static NEXT_ID: AtomicU64 = AtomicU64::new(1);
+
 pub(crate) struct Router {
+    id: u64,
     setup: RwLock<Arc<Setup>>,
     failed: Mutex<HashMap<Proxy, Instant>>,
     helper: Arc<RwLock<Option<PathBuf>>>,
@@ -47,6 +52,7 @@ fn on_this_computer(host: &str) -> bool {
 impl Default for Router {
     fn default() -> Self {
         Router {
+            id: NEXT_ID.fetch_add(1, Relaxed),
             setup: RwLock::new(Arc::new(Setup {
                 route: ProxyRoute::default(),
                 script: None,
@@ -59,6 +65,11 @@ impl Default for Router {
 }
 
 impl Router {
+    /// A number no other router has, for keeping connections apart by the route they took.
+    pub fn id(&self) -> u64 {
+        self.id
+    }
+
     /// Applies settings. An address that can't be read means direct, and the route says so.
     pub fn configure(&self, settings: &ProxySettings, password: Option<&str>) {
         let mut route = super::route(settings);

@@ -136,8 +136,9 @@ impl WayKey {
     }
 }
 
-pub(crate) struct Net {
-    pub(crate) router: Router,
+/// Everything every way out shares: the clients, the logins, the FTP pool and the HTTP/2
+/// slots. A [`Net`] is this plus the router that decides where its requests go.
+pub(crate) struct Shared {
     /// One client per way out. They never follow redirects (`session` does, and checks
     /// every hop).
     clients: Mutex<Vec<(WayKey, Arc<Kept>)>>,
@@ -148,7 +149,8 @@ pub(crate) struct Net {
     /// Siler's own list of trusted SSH server keys (next to the database); `None` in tests
     /// that never use SFTP.
     pub(crate) known_hosts: RwLock<Option<std::path::PathBuf>>,
-    /// Idle FTP control connections, for the next range from the same server.
+    /// Idle FTP control connections, for the next range from the same server (kept per
+    /// route, see `transport::ftp`).
     pub(crate) ftp_pool: crate::transport::ftp::Pool,
     /// HTTP/2 connections per server for range workers; 0 = HTTP/1.1 only.
     h2_slots: AtomicU8,
@@ -157,6 +159,22 @@ pub(crate) struct Net {
     /// Certificates the tests' own HTTPS servers are signed with.
     #[cfg(test)]
     pub(crate) test_roots: Mutex<Vec<reqwest::Certificate>>,
+}
+
+/// The way requests go out, over the clients and logins in [`Shared`]. The engine has one
+/// for the settings' proxy, and [`Net::through`] makes another for a download that chose
+/// its own proxy: it shares the clients (they are kept per way out) and the logins.
+pub(crate) struct Net {
+    pub(crate) router: Arc<Router>,
+    shared: Arc<Shared>,
+}
+
+impl std::ops::Deref for Net {
+    type Target = Shared;
+
+    fn deref(&self) -> &Shared {
+        &self.shared
+    }
 }
 
 impl Net {
@@ -171,17 +189,19 @@ impl Net {
         lookup: Arc<dyn Lookuper>,
     ) -> Result<Net> {
         let net = Net {
-            router: Router::default(),
-            clients: Mutex::new(Vec::new()),
-            lookup,
-            setup: AtomicU64::new(0),
-            hosts: Mutex::new(HashMap::new()),
-            known_hosts: RwLock::new(None),
-            ftp_pool: Default::default(),
-            h2_slots: AtomicU8::new(0),
-            h2_next: AtomicUsize::new(0),
-            #[cfg(test)]
-            test_roots: Mutex::new(Vec::new()),
+            router: Arc::new(Router::default()),
+            shared: Arc::new(Shared {
+                clients: Mutex::new(Vec::new()),
+                lookup,
+                setup: AtomicU64::new(0),
+                hosts: Mutex::new(HashMap::new()),
+                known_hosts: RwLock::new(None),
+                ftp_pool: Default::default(),
+                h2_slots: AtomicU8::new(0),
+                h2_next: AtomicUsize::new(0),
+                #[cfg(test)]
+                test_roots: Mutex::new(Vec::new()),
+            }),
         };
         // A computer that can't make a client at all says so now, not at the first download.
         net.build(&net.exit(Via::Direct, true), &How::Plain, None, false, None)?;
@@ -196,6 +216,15 @@ impl Net {
         self.setup.fetch_add(1, Relaxed);
         self.clients.lock().unwrap().clear();
         self.ftp_pool.clear();
+    }
+
+    /// Another way out over the same clients and logins, routed by `router` (configured by
+    /// the caller).
+    pub(crate) fn through(&self, router: Router) -> Net {
+        Net {
+            router: Arc::new(router),
+            shared: self.shared.clone(),
+        }
     }
 
     /// How many HTTP/2 connections range workers may open to a server; 0 keeps them on

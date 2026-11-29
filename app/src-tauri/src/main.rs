@@ -790,16 +790,20 @@ fn open_engine(app: &tauri::App) -> Result<Engine, String> {
     // Known before the engine resumes anything, so a media download picked up at start can
     // be rebuilt.
     let ffmpeg = media::find_ffmpeg(app.handle());
-    // The manual proxy's password is the only secret needed before anything runs.
-    let proxy_password = tauri::async_runtime::block_on(async {
-        match Engine::peek_settings(&data_dir) {
-            Ok(s) if s.proxy.needs_password() => logins::proxy_password().await,
-            _ => None,
+    // The passwords of the proxies already in use are the only secrets needed before
+    // anything runs; the others are read when something is about to use them.
+    let proxy_passwords = tauri::async_runtime::block_on(async {
+        let mut found = std::collections::HashMap::new();
+        for id in Engine::peek_proxies_in_use(&data_dir).unwrap_or_default() {
+            if let Some(password) = logins::proxy_password(&id).await {
+                found.insert(id, password);
+            }
         }
+        found
     });
     engine_runtime()
         .map_err(|e| format!("Siler couldn't start its download threads: {e}"))?
-        .block_on(async { Engine::open_with(&data_dir, proxy_password, ffmpeg) })
+        .block_on(async { Engine::open_with_passwords(&data_dir, proxy_passwords, ffmpeg) })
         .map_err(|e| {
             format!(
                 "Siler couldn't open its database in {}:\n{e}",
@@ -1070,7 +1074,9 @@ fn main() {
             commands::proxy_status,
             commands::check_proxy,
             commands::set_proxy_password,
-            commands::proxy_password_saved,
+            commands::saved_proxy_passwords,
+            commands::forget_proxy_password,
+            commands::set_download_proxy,
             commands::list_queues,
             commands::create_queue,
             commands::update_queue,

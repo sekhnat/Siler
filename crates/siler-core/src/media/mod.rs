@@ -341,6 +341,9 @@ pub struct NewMediaDownload {
     pub hint: Option<SourceHint>,
     /// Where the link came from, to find it again when it expires.
     pub link: crate::LinkSource,
+    /// The proxy it goes through: a saved proxy's id, or `direct`; the settings' own way
+    /// (and its site's rule) when absent.
+    pub proxy: Option<String>,
 }
 /// A track's view for the UI.
 fn track_view(t: &Track) -> TrackView {

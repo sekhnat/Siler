@@ -3,7 +3,7 @@
   import { ArrowLeft, FileArchive, Folder, FolderOpen, LoaderCircle, Lock, Search, TriangleAlert, X } from "@lucide/svelte";
   import { open } from "@tauri-apps/plugin-dialog";
   import { onMount } from "svelte";
-  import { api, errorText, type ZipItem, type ZipListing } from "../api";
+  import { api, errorText, type ProxyPick, type ZipItem, type ZipListing } from "../api";
   import { bytes } from "../format";
   import { toasts } from "../store.svelte";
   import QueuePicker from "./QueuePicker.svelte";
@@ -11,6 +11,7 @@
   let {
     url,
     pendingId = null,
+    proxy = null,
     archiveName,
     baseDir,
     queueId = $bindable(),
@@ -19,6 +20,8 @@
   }: {
     url: string;
     pendingId?: number | null;
+    /** The proxy chosen for the archive's download. */
+    proxy?: ProxyPick;
     /** The archive's file name: picked files go into a folder named after it. */
     archiveName: string;
     /** The folder the archive itself would have gone to. */
@@ -38,7 +41,7 @@
 
   onMount(async () => {
     try {
-      listing = await api.zipList(url, pendingId);
+      listing = await api.zipList(url, pendingId, proxy);
     } catch (e) {
       loadError = errorText(e);
     }
@@ -84,6 +87,7 @@
         pendingId,
         queueId,
         startPaused,
+        proxy,
       });
       toasts.show(t("zip-preview-added", { count: n }), "success");
       ondone();

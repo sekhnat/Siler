@@ -754,9 +754,10 @@ pub(crate) async fn drive(inner: &Arc<Inner>, id: i64, run: &Arc<Running>) -> Re
     run.downloaded.store(have, Relaxed);
     *run.sample.lock().expect("sample lock") = (std::time::Instant::now(), have, 0.0);
 
+    let net = inner.net_for(rec.extras.proxy.as_deref(), &rec.url)?;
     let c = Arc::new(Fetch {
         http: Http::new(
-            inner.net.clone(),
+            net,
             &url,
             rec.meta.clone(),
             &s.user_agent,

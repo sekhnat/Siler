@@ -4,7 +4,7 @@
   import { open } from "@tauri-apps/plugin-dialog";
   import { onMount } from "svelte";
   import { slide } from "svelte/transition";
-  import { ALGO_LABEL, api, errorText, MAIN_QUEUE, type Category, type Checksum, type ContainerChoice, type HostKeyRequest, type LoginRequest, type MediaProbe, type Pending, type ProbeError, type ProbeResult, type Selection, type Settings, type SubtitleMode } from "../api";
+  import { ALGO_LABEL, api, errorText, MAIN_QUEUE, type Category, type Checksum, type ContainerChoice, type HostKeyRequest, type LoginRequest, type MediaProbe, type Pending, type ProbeError, type ProbeResult, type ProxyPick, type Selection, type Settings, type SubtitleMode } from "../api";
   import { CATEGORIES, categoryMeta } from "../categories";
   import { bytes, host, looksLikeUrl, nameFromUrl, parseUrls, percent } from "../format";
   import { toasts } from "../store.svelte";
@@ -14,6 +14,7 @@
   import MediaPicker from "./MediaPicker.svelte";
   import QueuePicker from "./QueuePicker.svelte";
   import ZipPreview from "./ZipPreview.svelte";
+  import ProxyPicker from "./ProxyPicker.svelte";
 
   let {
     initialUrl = "",
@@ -55,6 +56,8 @@
   // svelte-ignore state_referenced_locally
   let queueId = $state(pending?.queue_id ?? MAIN_QUEUE);
   let category = $state<Category>("other");
+  /** The proxy for this download: a saved proxy's id, `direct`, or null for the settings'. */
+  let proxy = $state<ProxyPick>(null);
   // A stream (HLS or DASH), or a stream that can't be downloaded: its tracks are the form.
   let mediaProbe = $state<MediaProbe | null>(null);
   let selection = $state<Selection>({ video: null, audio: [], subtitles: [] });
@@ -170,7 +173,8 @@
   }
 
   let seq = 0;
-  async function runProbe(target: string) {
+  /** With `again`, only the proxy changed: what was typed or picked stays. */
+  async function runProbe(target: string, again = false) {
     const mine = ++seq;
     probing = true;
     probeError = "";
@@ -180,7 +184,7 @@
       // The extension may hand over the stream itself, with the page's link.
       const given = !!pending?.stream && target === pending.url;
       if (given || streamLike(target)) {
-        const m = await api.probeMedia(target, pending?.id);
+        const m = await api.probeMedia(target, pending?.id, proxy);
         if (mine !== seq) return;
         if (m.kind !== "direct" && m.kind !== "not_media") {
           showMedia(m);
@@ -194,10 +198,10 @@
         }
       }
       mediaProbe = null;
-      const p = await api.probe(target, pending?.id);
+      const p = await api.probe(target, pending?.id, proxy);
       if (mine !== seq) return;
       if (!streamLike(target) && manifestLike(p)) {
-        const m = await api.probeMedia(target, pending?.id).catch(() => null);
+        const m = await api.probeMedia(target, pending?.id, proxy).catch(() => null);
         if (mine !== seq) return;
         if (m && m.kind !== "direct" && m.kind !== "not_media") {
           showMedia(m);
@@ -207,6 +211,8 @@
       probe = p;
       loginNeeded = null;
       hostKeyNeeded = null;
+      probedOk = true;
+      if (again) return;
       // A name from the command line, or a video's title the extension found, is kept.
       if (!pending?.keep_name && !(pending?.site && pending.filename)) filename = p.filename;
       category = p.category;
@@ -223,10 +229,16 @@
     }
   }
 
-  // Re-check the link shortly after the user stops typing.
+  // Re-check the link shortly after the user stops typing, or picks another proxy.
+  let probedUrl = "";
+  /** The check of `probedUrl` worked, so the name, category and folder came from it. */
+  let probedOk = false;
   $effect(() => {
     const target = url.trim();
+    void proxy;
     if (!looksLikeUrl(target)) {
+      probedUrl = "";
+      probedOk = false;
       probe = null;
       mediaProbe = null;
       probeError = "";
@@ -234,7 +246,16 @@
       hostKeyNeeded = null;
       return;
     }
-    const timer = setTimeout(() => runProbe(target), pending ? 0 : 350);
+    // The same address again (another proxy): only the check is redone.
+    const again = target === probedUrl && probedOk;
+    const timer = setTimeout(
+      () => {
+        if (target !== probedUrl) probedOk = false;
+        probedUrl = target;
+        runProbe(target, again);
+      },
+      pending ? 0 : 350,
+    );
     return () => clearTimeout(timer);
   });
 
@@ -293,6 +314,7 @@
           startPaused,
           pendingId: pending?.id ?? null,
           queueId,
+          proxy,
         });
         ondone();
       } catch (e) {
@@ -318,6 +340,7 @@
         queueId,
         checksum: checksumText.trim() || null,
         mirrors: mirrorLines.length ? mirrorLines : null,
+        proxy,
       });
       ondone();
     } catch (e) {
@@ -356,6 +379,7 @@
   <ZipPreview
     url={probe.final_url}
     pendingId={pending?.id ?? null}
+    {proxy}
     archiveName={filename.trim() || probe.filename}
     baseDir={dir}
     bind:queueId
@@ -531,6 +555,8 @@
   {/if}
 
   {/if}
+
+  <ProxyPicker bind:value={proxy} url={url.trim()} />
 
   <div class="actions">
     <button class="btn btn-ghost" onclick={oncancel}>{t("add-cancel")}</button>
@@ -782,6 +808,8 @@
   }
   .actions {
     display: flex;
+    flex-wrap: wrap;
+    align-items: center;
     gap: 8px;
     padding-top: 4px;
   }

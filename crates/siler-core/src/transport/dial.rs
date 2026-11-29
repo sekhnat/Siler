@@ -156,7 +156,14 @@ impl Exit {
                 rejected,
                 asked,
             },
-            _ => Error::ProxyAuth,
+            Some(proxy) => Error::ProxyAuth {
+                proxy: proxy.to_string(),
+                rejected,
+            },
+            None => Error::ProxyAuth {
+                proxy: String::new(),
+                rejected,
+            },
         }
     }
 

@@ -23,11 +23,12 @@
   import { t } from "../i18n";
   import { Search, ShieldCheck, Waypoints, X } from "@lucide/svelte";
   import { onMount } from "svelte";
-  import { api, MAIN_QUEUE, type Category, type OnConflict, type Settings } from "../api";
+  import { api, MAIN_QUEUE, type Category, type OnConflict, type ProxyPick, type Settings } from "../api";
   import { CATEGORIES, categoryOf } from "../categories";
   import { bytes, host, nameFromUrl } from "../format";
   import { toasts } from "../store.svelte";
   import QueuePicker from "./QueuePicker.svelte";
+  import ProxyPicker from "./ProxyPicker.svelte";
 
   let { items, ondone, oncancel }: { items: BatchItem[]; ondone: () => void; oncancel: () => void } = $props();
 
@@ -39,6 +40,8 @@
   let conflict = $state<OnConflict>("rename");
   // svelte-ignore state_referenced_locally
   let queueId = $state(items.find((i) => i.queueId)?.queueId ?? MAIN_QUEUE);
+  /** The proxy for all of them: a saved proxy's id, `direct`, or null for the settings'. */
+  let proxy = $state<ProxyPick>(null);
   let busy = $state(false);
 
   onMount(async () => {
@@ -74,9 +77,9 @@
       try {
         if (checked[it.key] && isStream(it)) {
           // A manifest is a stream: its default tracks, as a media download.
-          await api.addMedia({ url: it.url, startPaused, pendingId: it.pendingId, onConflict: conflict, queueId });
+          await api.addMedia({ url: it.url, startPaused, pendingId: it.pendingId, onConflict: conflict, queueId, proxy });
         } else if (checked[it.key]) {
-          await api.add({ url: it.url, filename: it.filename, dir: it.dir ?? null, startPaused, pendingId: it.pendingId, onConflict: conflict, queueId });
+          await api.add({ url: it.url, filename: it.filename, dir: it.dir ?? null, startPaused, pendingId: it.pendingId, onConflict: conflict, queueId, proxy });
         } else if (it.pendingId != null) {
           await api.dismissPending(it.pendingId);
         }
@@ -136,6 +139,8 @@
       <div class="none hint">{t("batch-nothing-matches-the-filter")}</div>
     {/each}
   </div>
+
+  <ProxyPicker bind:value={proxy} />
 
   <div class="actions">
     <button class="btn btn-ghost" onclick={oncancel} disabled={busy}>{t("batch-cancel")}</button>
@@ -289,6 +294,7 @@
   }
   .actions {
     display: flex;
+    flex-wrap: wrap;
     align-items: center;
     gap: 8px;
   }

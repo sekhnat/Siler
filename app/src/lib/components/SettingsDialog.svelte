@@ -9,6 +9,7 @@
   import { toasts } from "../store.svelte";
   import { theme, type ThemePref } from "../theme.svelte";
   import CategoryEditor from "./CategoryEditor.svelte";
+  import ProxyListEditor from "./ProxyListEditor.svelte";
   import Modal from "./Modal.svelte";
   import SkinPicker from "./SkinPicker.svelte";
 
@@ -39,7 +40,7 @@
   }
 
   function blankRule(host: string) {
-    return { host, connections: 0, speed_limit: 0, downloads: 0, per_download: 0 };
+    return { host, connections: 0, speed_limit: 0, downloads: 0, per_download: 0, proxy: null };
   }
 
   /** Puts the cursor in the rule's first number, for the site the window was opened for. */
@@ -54,9 +55,13 @@
   let route = $state<ProxyRoute | null>(null);
   let logins = $state<SavedLogin[]>([]);
   let keyring = $state(true);
-  // Typed proxy password; saved to the keyring on Save. Empty = keep the saved one.
-  let proxyPassword = $state("");
-  let proxyPasswordSaved = $state(false);
+  // Typed passwords of the saved proxies, by id; saved to the keyring on Save. Empty = keep
+  // the saved one.
+  let proxyPasswords = $state<Record<string, string>>({});
+  /** The saved proxies that have a password in the keyring. */
+  let proxyPasswordsSaved = $state<string[]>([]);
+  // svelte-ignore state_referenced_locally
+  const proxiesWas = settings.proxy.proxies.map((p) => p.id);
   // Starting at login is the autostart file itself, not a stored setting: read it on open,
   // write it on Save.
   let autostart = $state(false);
@@ -77,7 +82,7 @@
       keyring = await api.keyringAvailable().catch(() => false);
       if (!keyring) return;
       logins = await api.savedLogins().catch(() => []);
-      proxyPasswordSaved = await api.proxyPasswordSaved().catch(() => false);
+      proxyPasswordsSaved = await api.savedProxyPasswords().catch(() => [] as string[]);
     })();
   });
 
@@ -183,8 +188,14 @@
       }
       const saved = await api.setSettings(s);
       setChosenLanguage(saved.language);
-      if (proxyPassword && saved.proxy.mode === "manual" && saved.proxy.username.trim()) {
-        await api.setProxyPassword(proxyPassword);
+      for (const p of saved.proxy.proxies) {
+        const typed = proxyPasswords[p.id];
+        if (typed && p.username.trim()) await api.setProxyPassword(p.id, typed);
+      }
+      for (const id of proxiesWas) {
+        if (!saved.proxy.proxies.some((p) => p.id === id) && proxyPasswordsSaved.includes(id)) {
+          await api.forgetProxyPassword(id).catch(() => {});
+        }
       }
       if (autostart !== autostartWas) await api.setAutostart(autostart);
       onsaved(saved);
@@ -408,6 +419,7 @@
             <span>{t("settings-site-connections-each")}</span>
             <span>{t("settings-site-connections-in-all")}</span>
             <span>{t("settings-site-speed")}</span>
+            <span>{t("settings-site-proxy")}</span>
             <span></span>
           </div>
         {/if}
@@ -432,6 +444,11 @@
               bind:value={() => Math.round(limit.speed_limit / 1024), (v) => (limit.speed_limit = count(v) * 1024)}
               title={t("settings-server-speed-limit")}
             />
+            <select class="input" bind:value={() => limit.proxy ?? "", (v) => (limit.proxy = v || null)} title={t("settings-site-proxy-hint")}>
+              <option value="">{t("settings-site-proxy-default")}</option>
+              <option value="direct">{t("settings-no-proxy")}</option>
+              {#each s.proxy.proxies as p (p.id)}<option value={p.id}>{p.name || `${p.host}:${p.port}`}</option>{/each}
+            </select>
             <button class="icon-btn sm" title={t("settings-remove")} onclick={() => (s.server_limits = s.server_limits.filter((_, j) => j !== i))}><X size={15} /></button>
           </div>
         {/each}
@@ -585,43 +602,15 @@
         </div>
       </div>
       {#if s.proxy.mode === "manual"}
-        <div class="proxy">
-          <label class="field">
-            <span class="label">{t("settings-type")}</span>
-            <select class="input" bind:value={s.proxy.scheme}>
-              <option value="http">{t("settings-http")}</option>
-              <option value="https">{t("settings-https")}</option>
-              <option value="socks4">{t("settings-socks4")}</option>
-              <option value="socks4a">{t("settings-socks4a")}</option>
-              <option value="socks5">{t("settings-socks5")}</option>
-            </select>
-          </label>
-          <label class="field">
-            <span class="label">{t("settings-address")}</span>
-            <input class="input" bind:value={s.proxy.host} placeholder={t("settings-proxy-example-com")} spellcheck="false" />
-          </label>
-          <label class="field">
-            <span class="label">{t("settings-port")}</span>
-            <input class="input" type="number" min="1" max="65535" bind:value={s.proxy.port} />
-          </label>
-        </div>
-        <div class="row2">
-          <label class="field">
-            <span class="label">{t("settings-username")} <span class="hint">{t("settings-optional")}</span></span>
-            <input class="input" bind:value={s.proxy.username} autocomplete="off" spellcheck="false" />
-          </label>
-          <label class="field">
-            <span class="label">{t("settings-password")}</span>
-            <input
-              class="input"
-              type="password"
-              bind:value={proxyPassword}
-              disabled={!s.proxy.username.trim() || !keyring}
-              placeholder={!keyring ? t("settings-no-keyring-available") : proxyPasswordSaved ? t("settings-saved-in-the-keyring") : ""}
-              autocomplete="new-password"
-            />
-          </label>
-        </div>
+        <label class="field">
+          <span class="label">{t("proxies-use")}</span>
+          <select class="input" bind:value={s.proxy.manual} disabled={!s.proxy.proxies.length}>
+            {#each s.proxy.proxies as p (p.id)}
+              <option value={p.id}>{p.name || `${p.host}:${p.port}`}</option>
+            {/each}
+          </select>
+          {#if !s.proxy.proxies.length}<span class="hint">{t("proxies-add-one-below")}</span>{/if}
+        </label>
         <div class="proxy ftp">
           <label class="field">
             <span class="label">{t("settings-ftp-proxy")} <span class="hint">{t("settings-optional")}</span></span>
@@ -654,6 +643,7 @@
       {:else if proxyEdited}
         <div class="route hint">{t("settings-applies-when-you-save")}</div>
       {/if}
+      <ProxyListEditor bind:s bind:passwords={proxyPasswords} saved={proxyPasswordsSaved} {keyring} />
       <div class="field">
         <span class="label">{t("settings-proxy-test")}</span>
         <div class="proxy-test">
@@ -951,7 +941,7 @@
   }
   .limit {
     display: grid;
-    grid-template-columns: 1fr 62px 84px 84px 84px 30px;
+    grid-template-columns: 1fr 62px 84px 84px 84px 130px 30px;
     gap: 6px;
     align-items: center;
     margin-top: 8px;

@@ -287,7 +287,12 @@ impl Inner {
             let limits = siler_media::ParseLimits::default();
             fresh.hint = found.hint.map(|h| h.checked(&limits)).transpose()?;
             let probe = Engine::from_inner(self.clone())
-                .probe_media(url.as_str(), &fresh.meta, fresh.hint.as_ref())
+                .probe_media_via(
+                    url.as_str(),
+                    &fresh.meta,
+                    fresh.hint.as_ref(),
+                    rec.extras.proxy.as_deref(),
+                )
                 .await?;
             if !matches!(probe.kind, MediaKind::Hls | MediaKind::Dash) {
                 return Err(Error::LinkMismatch(
@@ -300,7 +305,8 @@ impl Inner {
         }
 
         let s = self.settings();
-        let p = probe::probe(&self.net, url.as_str(), &fresh.meta, &s.user_agent).await?;
+        let net = self.net_for(rec.extras.proxy.as_deref(), &rec.url)?;
+        let p = probe::probe(&net, url.as_str(), &fresh.meta, &s.user_agent).await?;
         let zip = rec.extras.zip_entry.as_ref();
         let old_size = zip.map(|z| z.archive_size).or(rec.total_size);
         match (old_size, p.total_size) {
@@ -354,7 +360,7 @@ impl Inner {
                 let mut here = vec![0u8; len as usize];
                 file.read_exact_at(&mut here, at)?;
                 let there = probe::fetch_range(
-                    &self.net,
+                    &net,
                     &p.final_url,
                     &p.final_meta,
                     &s.user_agent,
@@ -479,7 +485,10 @@ impl Inner {
         }
         .bound_to(&first.url);
         let ua = self.settings().user_agent;
-        let led = match probe::probe(&self.net, &first.url, &meta, &ua).await {
+        let Ok(net) = self.net_for(rec.extras.proxy.as_deref(), &rec.url) else {
+            return false;
+        };
+        let led = match probe::probe(&net, &first.url, &meta, &ua).await {
             Ok(led) => led,
             Err(e) => {
                 tracing::info!("download {id}: the first address gave no fresh link: {e}");
