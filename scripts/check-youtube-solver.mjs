@@ -28,7 +28,10 @@ if (!process.permission) {
   const flag = major >= 24 ? "--permission" : "--experimental-permission";
   // Newer Node versions also gate the network (the check needs it); older ones don't know the flag.
   const net = process.allowedNodeEnvironmentFlags.has("--allow-net") ? ["--allow-net"] : [];
-  const r = spawnSync(process.execPath, [flag, ...net, `--allow-fs-read=${root}`, self, ...process.argv.slice(2)], { stdio: "inherit" });
+  // YouTube sets a fresh visitor's cookies in many headers (17 KB seen on GitHub's runners);
+  // fetch refuses more than 16 KB of them (UND_ERR_HEADERS_OVERFLOW) unless told otherwise.
+  const headers = "--max-http-header-size=65536";
+  const r = spawnSync(process.execPath, [flag, headers, ...net, `--allow-fs-read=${root}`, self, ...process.argv.slice(2)], { stdio: "inherit" });
   process.exit(r.status ?? 1);
 }
 
