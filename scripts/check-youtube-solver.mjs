@@ -60,7 +60,9 @@ try {
   }
   playerText = await get(url);
 } catch (e) {
-  console.error(`COULD NOT FETCH: ${e.message}`);
+  // `fetch failed` hides the reason in `cause` (ERR_ACCESS_DENIED: the permission model; ECONNRESET, ETIMEDOUT...: the network).
+  const why = e.cause ? ` (${e.cause.code || e.cause.message || e.cause})` : "";
+  console.error(`COULD NOT FETCH: ${e.message}${why} [node ${process.version}]`);
   process.exit(2);
 }
 console.log(`player: ${url} (${(playerText.length / 1e6).toFixed(1)} MB)`);
