@@ -442,3 +442,96 @@ test("YouTube: the player API is asked with each client's own user agent", async
     assert.equal(asks[i].headers["User-Agent"], c.context.client.userAgent, c.name);
   });
 });
+
+test("YouTube: the player script fetched for the challenges is the TV variant, as yt-dlp's default", async () => {
+  // The main variant of player 05a4ffc0 and later has top-level code (`new X`) that the
+  // ejs solver runs after stripping the inheritance calls it needs, so it throws
+  // "a.addOnDisposeCallback is not a function" and no link is finished. The TV variant of
+  // the same player solves; yt-dlp 2026.11.23 made it the default for that reason.
+  const fetched = [];
+  const bodies = [];
+  const page = {
+    URL,
+    URLSearchParams,
+    TextEncoder,
+    crypto,
+    location: { origin: "https://www.youtube.com" },
+    window: {
+      ytcfg: {
+        get: (k) => ({ VISITOR_DATA: "visitor", PLAYER_JS_URL: "/s/player/b485e332/player_ias.vflset/en_US/base.js" })[k],
+      },
+    },
+    document: { cookie: "", getElementById: () => null, querySelector: () => null },
+    fetch: async (url, init) => {
+      if (url.includes("/youtubei/v1/player")) {
+        bodies.push(JSON.parse(init.body));
+        return { ok: true, status: 200, json: async () => ({ playabilityStatus: { status: "OK" }, streamingData: { adaptiveFormats: [] } }) };
+      }
+      fetched.push(url);
+      return { ok: true, status: 200, text: async () => "var x={signatureTimestamp:20779,autonavState:1};" };
+    },
+  };
+  const ctx = vm.createContext(page);
+  vm.runInContext(fs.readFileSync(path.join(ext, "media/youtube/page.js"), "utf8"), ctx, { filename: "page.js" });
+  const out = await ctx.silerYouTubeInPage({ videoId: "dQw4w9WgXcQ", clients: plain(K.youtube.clients()), libs: {}, cached: null });
+  assert.equal(out.ok, true, out.error);
+  assert.deepEqual(fetched, ["https://www.youtube.com/s/player/b485e332/tv-player-ias.vflset/tv-player-ias.js"]);
+  assert.equal(out.playerUrl, fetched[0]);
+  // The timestamp read from that script goes along with the clients that run player code.
+  assert.ok(bodies.some((b) => b.playbackContext.contentPlaybackContext.signatureTimestamp === 20779));
+});
+
+/** page.js against a stand-in watch page whose ytcfg says `cfg`; records what it fetched and the API bodies it sent. */
+async function runYouTubePage(cfg, cached = null) {
+  const fetched = [];
+  const bodies = [];
+  const page = {
+    URL,
+    URLSearchParams,
+    TextEncoder,
+    crypto,
+    location: { origin: "https://www.youtube.com" },
+    window: { ytcfg: { get: (k) => ({ VISITOR_DATA: "visitor", PLAYER_JS_URL: "/s/player/b485e332/player_es6.vflset/en_US/base.js", ...cfg })[k] } },
+    document: { cookie: "", getElementById: () => null, querySelector: () => null },
+    fetch: async (url, init) => {
+      if (url.includes("/youtubei/v1/player")) {
+        bodies.push(JSON.parse(init.body));
+        return { ok: true, status: 200, json: async () => ({ playabilityStatus: { status: "OK" }, streamingData: { adaptiveFormats: [] } }) };
+      }
+      fetched.push(url);
+      return { ok: true, status: 200, text: async () => "var x={signatureTimestamp:20779,autonavState:1};" };
+    },
+  };
+  const ctx = vm.createContext(page);
+  vm.runInContext(fs.readFileSync(path.join(ext, "media/youtube/page.js"), "utf8"), ctx, { filename: "page.js" });
+  const out = await ctx.silerYouTubeInPage({ videoId: "dQw4w9WgXcQ", clients: plain(K.youtube.clients()), libs: {}, cached });
+  assert.equal(out.ok, true, out.error);
+  const sts = bodies.map((b) => b.playbackContext.contentPlaybackContext.signatureTimestamp);
+  return { out, fetched, sts };
+}
+
+const TV_PLAYER = "https://www.youtube.com/s/player/b485e332/tv-player-ias.vflset/tv-player-ias.js";
+
+test("YouTube: the signature timestamp sent is the one of the player script that solves, not the page's", async () => {
+  // A page served a `tcl` variant carries an 8-digit STS (the usual one with `001` after
+  // it). Players with different STS give different answers to the same challenge, so
+  // sending it along with links finished by the TV player's code ("The page needs to be
+  // reloaded") would mismatch; the TV script's own timestamp goes.
+  const { fetched, sts } = await runYouTubePage({ STS: 20779001 });
+  assert.deepEqual(fetched, [TV_PLAYER]);
+  // The clients that run player code send it (ios_producer, which doesn't, sends none).
+  assert.ok(sts.some((s) => s === 20779));
+  assert.ok(!sts.includes(20779001));
+});
+
+test("YouTube: a player cached with its timestamp is not fetched again for it", async () => {
+  const { fetched, sts } = await runYouTubePage({ STS: 20779001 }, { url: TV_PLAYER, code: "preprocessed", sts: 20779 });
+  assert.deepEqual(fetched, []);
+  assert.ok(sts.some((s) => s === 20779));
+  assert.ok(!sts.includes(20779001));
+});
+
+test("YouTube: with no player script to read, the page's own timestamp is the fallback", async () => {
+  const { sts } = await runYouTubePage({ STS: 20000, PLAYER_JS_URL: "" });
+  assert.ok(sts.some((s) => s === 20000));
+});

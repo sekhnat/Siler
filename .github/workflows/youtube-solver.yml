@@ -1,0 +1,25 @@
+# Checks every day that the YouTube solver vendored in the extension still solves the player
+# YouTube serves (scripts/check-youtube-solver.mjs). When YouTube ships a player the solver
+# can't handle, YouTube downloads break for users; this goes red first.
+# It needs the network and YouTube's current player, so it is not part of the tests that run
+# on pushes. It can also be run by hand (Actions → YouTube solver → Run workflow).
+name: YouTube solver
+
+on:
+  schedule:
+    - cron: "17 5 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  solver:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - run: node scripts/check-youtube-solver.mjs

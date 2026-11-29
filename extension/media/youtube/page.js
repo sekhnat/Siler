@@ -75,10 +75,16 @@ async function silerYouTubeInPage(args) {
       document.querySelector('script[src*="/s/player/"]')?.src ||
       "";
     const pid = /\/s\/player\/([0-9a-zA-Z_-]{8})\//.exec(jsUrl)?.[1];
-    // yt-dlp's default player variant ("main").
-    const playerUrl = pid ? `${location.origin}/s/player/${pid}/player_ias.vflset/en_US/base.js` : null;
+    // yt-dlp's default player variant ("tv", since 2026.11.23). The "main" one of recent
+    // players has top-level code the ejs solver can't run once it has stripped the
+    // inheritance calls ("a.addOnDisposeCallback is not a function"); the TV one solves.
+    const playerUrl = pid ? `${location.origin}/s/player/${pid}/tv-player-ias.vflset/tv-player-ias.js` : null;
     const loggedIn = !!get("LOGGED_IN");
-    let sts = Number(get("STS")) || null;
+    // The page's own signature timestamp is only a fallback (below). It belongs to the
+    // player variant the page was served, which can be a `tcl` one (8 digits: the usual 5
+    // and `001`), not the one whose code finishes the links here. Players with different
+    // timestamps give different answers, so the one sent must be the solving script's.
+    let sts = null;
 
     // The page's own answer, for the title and captions (as yt-dlp's webpage client): a
     // player's (the watch page's, or the Shorts feed's, which moves between videos in place),
@@ -137,9 +143,11 @@ async function silerYouTubeInPage(args) {
       }
       return playerText || "";
     };
-    if (!sts && args.clients.some((c) => c.js)) {
-      sts = Number(/(?:signatureTimestamp|sts)\s*:\s*(\d{5})/.exec(await player())?.[1]) || null;
+    const cachedPlayer = args.cached && args.cached.url === playerUrl ? args.cached : null;
+    if (args.clients.some((c) => c.js)) {
+      sts = Number(cachedPlayer?.sts) || Number(/(?:signatureTimestamp|sts)\s*:\s*(\d{5,})/.exec(await player())?.[1]) || null;
     }
+    if (!sts) sts = Number(get("STS")) || null;
 
     for (const c of args.clients) {
       const headers = {
@@ -217,12 +225,12 @@ async function silerYouTubeInPage(args) {
         const requests = [];
         if (nSet.size) requests.push({ type: "n", challenges: [...nSet] });
         if (sigInputs.length) requests.push({ type: "sig", challenges: sigInputs });
-        const cached = args.cached && args.cached.url === playerUrl ? args.cached.code : null;
+        const cached = cachedPlayer?.code ?? null;
         const input = cached
           ? { type: "preprocessed", preprocessed_player: cached, requests }
           : { type: "player", player: await player(), requests, output_preprocessed: true };
         const res = jsc(input);
-        if (!cached && res?.preprocessed_player) out.preprocessed = { url: playerUrl, code: res.preprocessed_player };
+        if (!cached && res?.preprocessed_player) out.preprocessed = { url: playerUrl, code: res.preprocessed_player, sts };
         for (const r of res?.responses || []) {
           if (r.type !== "result") {
             out.solverError = String(r.error || "").split("\n")[0];

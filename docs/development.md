@@ -32,6 +32,11 @@ cd app && pnpm check
 # Extension tests
 node --test extension/tests/*.test.mjs
 
+# Does the vendored YouTube solver still solve the player YouTube serves today?
+# Needs the network; the "YouTube solver" workflow runs it daily. Exit 1: the solver
+# fails on the player; exit 2: the player couldn't be fetched.
+node scripts/check-youtube-solver.mjs
+
 # The translation catalog against the code (every key used, none unused)
 node app/locales/check.mjs
 
