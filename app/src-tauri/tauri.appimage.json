@@ -16,7 +16,8 @@
     ],
     "resources": {
       "resources/siler-integration.xpi": "siler-integration.xpi",
-      "../../dist/extension-chromium/": "chromium-extension/"
+      "../../dist/extension-chromium/": "chromium-extension/",
+      "../../LICENSE": "LICENSE"
     },
     "linux": {
       "appimage": {

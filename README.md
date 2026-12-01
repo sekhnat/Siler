@@ -154,9 +154,7 @@ cd .. && ./scripts/install-dev.sh          # release build + desktop and Firefox
 
 ## License
 
-Copyright © sekhnat. All rights reserved.
-
-The source code is published so it can be read and reviewed; no license is granted to copy, modify or redistribute it.
+Copyright © sekhnat. Siler is free software, licensed under the **GNU General Public License, version 3 or later** — see [`LICENSE`](LICENSE). You may use, study, change and share it; whatever you share stays open under the same terms.
 
 Third-party components keep their own licenses:
 - **FFmpeg**, bundled with releases, is LGPL-2.1-or-later and runs as a separate program. `scripts/build-ffmpeg.sh` builds it from the official release.

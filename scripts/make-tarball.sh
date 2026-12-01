@@ -5,7 +5,7 @@
 #   the signed Firefox extension (its path as the first argument, or the one
 #   scripts/sign-extension.sh left in ~/.local/share/siler), the Chromium extension
 #   (built here), the desktop entry, icons, native messaging manifests for a system-wide
-#   install (packages), INSTALL.txt, the README and FFmpeg's license.
+#   install (packages), INSTALL.txt, the LICENSE, the README and FFmpeg's license.
 # The AUR package (packaging/aur/siler-bin) installs from this tarball.
 set -euo pipefail
 
@@ -47,6 +47,7 @@ for family in firefox chromium; do
 done
 
 install -m644 "$root/README.md" "$out/README.md"
+install -m644 "$root/LICENSE" "$out/LICENSE"
 install -m644 "$license" "$out/LICENSE.FFmpeg"
 cat > "$out/INSTALL.txt" <<TXT
 Siler $version for Linux (x86-64)
